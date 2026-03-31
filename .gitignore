@@ -1,0 +1,59 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+*.pyc
+
+# Virtual environments (Broadened)
+venv/
+*venv/
+black_box_venv/
+env/
+.env
+.env.*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Streamlit
+.streamlit/
+
+# Temporary & Uploaded files
+tmp/
+*.log
+uploads/
+backend/uploads/
+
+# Model / data artifacts 
+*.pkl
+*.joblib
+*.csv
+data/
+models/
+
+# --- Additions for Black Box Data & Models ---
+
+# Large Data & Datasets
+backend/storage/shared_workspace/data/
+
+# Model Weights & Embeddings
+embeddings/
+faiss_indexes/
+*.npz
+*.index
+*.pt
+*.pth
+
+# Outputs & Reports
+outputs/
+backend/black_box_core/outputs/
+
+# Ignore generated job JSON files
+backend/storage/shared_workspace/storage/jobs/*.json
+
+backend/storage/index/index_metadata.json

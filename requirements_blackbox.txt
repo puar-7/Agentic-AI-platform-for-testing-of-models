@@ -1,0 +1,16 @@
+fastapi
+uvicorn
+python-multipart
+python-dotenv>=1.0.0
+torch>=2.0.0
+torchvision>=0.15.0
+faiss-cpu>=1.7.4
+numpy
+Pillow
+lime
+matplotlib
+tqdm
+scikit-image
+facenet-pytorch
+httpx
+fastmcp>=0.4.0

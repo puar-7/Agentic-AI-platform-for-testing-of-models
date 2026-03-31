@@ -1,0 +1,34 @@
+# =============================================================
+# docker-compose.gpu.yml — GPU Override
+#
+# Use this ALONGSIDE the main docker-compose.yml when running
+# on a machine with an NVIDIA GPU:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up
+#
+# Prerequisites on the HOST machine:
+#   1. NVIDIA GPU drivers installed
+#   2. NVIDIA Container Toolkit installed:
+#      https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/
+#
+# What this changes:
+#   - blackbox: Gets GPU access for PyTorch (faster embedding
+#     extraction, LIME computation)
+#   - ollama: Gets GPU access for LLM inference (much faster
+#     text generation)
+#
+# The PyTorch code auto-detects GPU via torch.cuda.is_available()
+# — no code changes needed. Ollama also auto-detects NVIDIA GPUs.
+# =============================================================
+
+services:
+
+  blackbox:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+

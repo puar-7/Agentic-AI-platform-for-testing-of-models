@@ -1,0 +1,104 @@
+# =============================================================
+# Docker Compose — Agentic AI Framework (Offline Deployment)
+#
+# Services:
+#   mongo     — MongoDB for workflow execution persistence
+#   ollama    — Local LLM server (llama3.2:3b by default)
+#   backend   — FastAPI main service (port 8000)
+#   blackbox  — FastAPI + MCP black-box pipeline (port 8001)
+#   frontend  — Streamlit UI (port 8501)
+#
+# Usage:
+#   docker compose up --build        # Build and start all services
+#   docker compose up -d             # Start in background
+#   docker compose logs -f backend   # Follow logs for a service
+#   docker compose down              # Stop all services
+#
+# First-time setup (needs internet):
+#   docker compose up --build
+#   docker compose exec ollama ollama pull llama3.2:3b
+#
+# To switch Ollama model:
+#   1. Change OLLAMA_MODEL in .env
+#   2. docker compose exec ollama ollama pull <new-model>
+#   3. docker compose restart backend
+#
+# For GPU support, add the override file:
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up
+# =============================================================
+
+services:
+
+  # ── MongoDB ──────────────────────────────────────────────────
+  mongo:
+    image: mongo:7
+    container_name: drdo-mongo
+    restart: unless-stopped
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+
+
+  # ── Backend (FastAPI — Main Service) ────────────────────────
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: drdo-backend
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - LLM_PROVIDER=ollama
+      - OLLAMA_BASE_URL=http://host.docker.internal:11434
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.2:3b}
+      - MONGODB_URI=mongodb://mongo:27017
+      - MONGODB_DB=agentic_framework
+      - BLACK_BOX_MCP_URL=http://blackbox:8001/mcp/sse
+      - HF_HOME=/app/.cache/huggingface
+      - SENTENCE_TRANSFORMERS_HOME=/app/.cache/huggingface
+      - TRANSFORMERS_OFFLINE=1
+      - HF_DATASETS_OFFLINE=1
+    volumes:
+      - ./backend/storage/uploads:/app/backend/storage/uploads
+      - ./backend/storage/index:/app/backend/storage/index
+      - ./backend/storage/shared_workspace:/app/backend/storage/shared_workspace
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      mongo:
+        condition: service_started
+
+  # ── Black-Box Service (FastAPI + MCP) ───────────────────────
+  blackbox:
+    build:
+      context: .
+      dockerfile: Dockerfile.blackbox
+    container_name: drdo-blackbox
+    restart: unless-stopped
+    ports:
+      - "8001:8001"
+    environment:
+      - TORCH_HOME=/app/.cache/torch
+      - PYTHONUNBUFFERED=1
+    volumes:
+      - ./backend/storage/shared_workspace:/app/backend/storage/shared_workspace
+
+  # ── Frontend (Streamlit UI) ─────────────────────────────────
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    container_name: drdo-frontend
+    restart: unless-stopped
+    ports:
+      - "8501:8501"
+    environment:
+      - BACKEND_URL=http://backend:8000
+    depends_on:
+      - backend
+
+volumes:
+  mongo_data:
+    name: drdo_mongo_data

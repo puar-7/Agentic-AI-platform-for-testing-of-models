@@ -1,0 +1,66 @@
+# =============================================================
+# Dockerfile.blackbox — Black-Box Service (FastAPI + MCP on port 8001)
+#
+# Handles:
+#   - Face embedding extraction (ResNet-50, FaceNet)
+#   - FAISS index build + retrieval
+#   - LIME explainability
+#   - Evaluation metrics
+#
+# Pre-bakes ResNet-50 and FaceNet model weights so the
+# container never needs internet at runtime.
+#
+# NOTE: This is the heaviest image (~4-5 GB) due to PyTorch.
+# =============================================================
+
+FROM python:3.11-slim
+
+# ── System dependencies ──────────────────────────────────────
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        build-essential \
+        curl \
+        libgl1 \
+        libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# ── Python dependencies ──────────────────────────────────────
+# Copy only requirements first for Docker layer caching
+COPY requirements_blackbox.txt ./
+RUN pip install --no-cache-dir -r requirements_blackbox.txt
+
+# ── Application source ───────────────────────────────────────
+COPY backend/ ./backend/
+
+# ── PYTHONPATH — makes black_box_core importable ─────────────
+# The adapter.py also does a runtime sys.path hack, but setting
+# PYTHONPATH is cleaner and ensures imports work everywhere.
+ENV PYTHONPATH="/app/backend/black_box_core:${PYTHONPATH}"
+
+# ── Pre-download model weights (baked into image) ────────────
+# ResNet-50 (~100 MB) + FaceNet/VGGFace2 (~90 MB)
+# At runtime, these resolve from the cache — no network needed.
+#
+# FALLBACK for FaceNet: if Google Drive is blocked during build,
+# manually download the .pt file and COPY it to:
+#   /app/.cache/torch/facenet-pytorch/20180402-114759-vggface2.pt
+ENV TORCH_HOME=/app/.cache/torch
+
+COPY offline_models/torch /app/.cache/torch
+
+# ── Runtime environment ──────────────────────────────────────
+ENV PYTHONUNBUFFERED=1
+
+# ── Create workspace directories ─────────────────────────────
+RUN mkdir -p backend/storage/shared_workspace/data \
+             backend/storage/shared_workspace/embeddings \
+             backend/storage/shared_workspace/faiss_indexes \
+             backend/storage/shared_workspace/outputs \
+             backend/storage/shared_workspace/metadata \
+             backend/storage/shared_workspace/storage/jobs
+
+EXPOSE 8001
+
+CMD ["uvicorn", "backend.black_box_service.server:app", "--host", "0.0.0.0", "--port", "8001"]

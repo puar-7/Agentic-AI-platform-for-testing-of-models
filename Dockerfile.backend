@@ -1,0 +1,57 @@
+# =============================================================
+# Dockerfile.backend — Main Backend (FastAPI on port 8000)
+#
+# Handles:
+#   - Chat mode (LLM via Ollama, hybrid retrieval)
+#   - Workflow orchestration (LangGraph)
+#   - Document upload / indexing
+#   - Static file serving for LIME outputs
+#
+# Pre-bakes the sentence-transformers embedding model so the
+# container never needs internet at runtime.
+# =============================================================
+
+FROM python:3.11-slim
+
+# ── System dependencies ──────────────────────────────────────
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        build-essential \
+        curl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# ── Python dependencies ──────────────────────────────────────
+# Copy only requirements first for Docker layer caching
+COPY requirements_main.txt ./
+RUN pip install --no-cache-dir -r requirements_main.txt
+
+# ── Application source ───────────────────────────────────────
+COPY backend/ ./backend/
+COPY frontend/ ./frontend/
+COPY .streamlit/ ./.streamlit/
+
+# ── Pre-download embedding model (baked into image) ──────────
+# This runs the download script at BUILD time so the model
+# is cached in the image. At runtime, TRANSFORMERS_OFFLINE=1
+# ensures no network calls are made.
+ENV HF_HOME=/app/.cache/huggingface
+ENV SENTENCE_TRANSFORMERS_HOME=/app/.cache/huggingface
+ENV TRANSFORMERS_CACHE=/app/.cache/huggingface
+
+COPY offline_models/huggingface /app/.cache/huggingface
+
+# ── Runtime environment ──────────────────────────────────────
+ENV TRANSFORMERS_OFFLINE=1
+ENV HF_DATASETS_OFFLINE=1
+ENV PYTHONUNBUFFERED=1
+
+# ── Create storage directories ───────────────────────────────
+RUN mkdir -p backend/storage/uploads \
+             backend/storage/index \
+             backend/storage/shared_workspace
+
+EXPOSE 8000
+
+CMD ["uvicorn", "backend.api.server:app", "--host", "0.0.0.0", "--port", "8000"]

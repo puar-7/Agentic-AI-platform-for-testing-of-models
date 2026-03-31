@@ -1,0 +1,30 @@
+# =============================================================
+# Dockerfile.frontend — Streamlit UI (port 8501)
+#
+# Lightweight image — only needs Streamlit and requests.
+# No ML models, no heavy dependencies.
+# =============================================================
+
+FROM python:3.11-slim
+
+WORKDIR /app
+
+# ── Python dependencies ──────────────────────────────────────
+RUN pip install --no-cache-dir \
+    streamlit>=1.30.0 \
+    requests
+
+# ── Application source ───────────────────────────────────────
+COPY frontend/ ./frontend/
+COPY .streamlit/ ./.streamlit/
+
+# ── Runtime environment ──────────────────────────────────────
+ENV PYTHONUNBUFFERED=1
+
+EXPOSE 8501
+
+CMD ["streamlit", "run", "frontend/app.py", \
+     "--server.port=8501", \
+     "--server.address=0.0.0.0", \
+     "--server.headless=true", \
+     "--browser.gatherUsageStats=false"]

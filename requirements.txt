@@ -1,0 +1,37 @@
+# Core framework
+langgraph>=0.0.40
+langchain>=0.2.0
+langchain-community>=0.2.0
+langchain-huggingface>=0.0.3
+
+# LLM / embeddings
+huggingface-hub>=0.20.0
+sentence-transformers>=2.2.0
+faiss-cpu>=1.7.4
+rank-bm25>=0.2.2
+
+# Ollama backend (offline LLM — used in Docker deployment)
+langchain-ollama>=0.1.0
+
+# Frontend
+streamlit>=1.30.0
+
+# Data / validation
+pydantic>=2.0
+
+# Utilities
+python-dotenv>=1.0.0
+fastapi
+uvicorn
+python-multipart
+pymongo
+requests
+httpx
+pypdf
+docx2txt
+python-pptx
+openpyxl
+
+# MCP — black-box microservice as MCP server, BlackBoxNode as MCP client
+fastmcp>=0.4.0
+mcp>=1.0.0

@@ -1,0 +1,38 @@
+# Virtual environments
+venv/
+*venv/
+blackbox_venv/
+black_box_venv/
+env/
+
+# Git
+.git/
+.gitignore
+
+# IDE / Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment files (injected at runtime, not baked in)
+.env
+.env.*
+
+# Gemini agent state
+.gemini/
+
+# Logs
+*.log
+tmp/

@@ -1,0 +1,167 @@
+import os
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# ------------------------------------------------------------------
+# Model registry
+#
+# Each entry maps a provider name to the config needed to serve it.
+# "source" tells the factory which backend to use:
+#   "hf"     → HuggingFace Serverless Inference API (requires internet)
+#   "ollama" → Local Ollama instance (offline capable)
+#
+# LLM_PROVIDER env var selects the active provider.
+# Default is "llama" (HF) for local development where a HF token exists.
+# Docker deployments set LLM_PROVIDER=ollama to use Ollama.
+# ------------------------------------------------------------------
+_MODEL_REGISTRY = {
+    "llama": {
+        "source":  "hf",
+        "repo_id": "meta-llama/Meta-Llama-3-8B-Instruct",
+        "display": "Llama 3 8B Instruct (HuggingFace Serverless)",
+    },
+    "ollama": {
+        "source":  "ollama",
+        "repo_id": "llama3.2:3b",
+        "display": "Ollama local (model set by OLLAMA_MODEL env var)",
+    },
+}
+
+_VALID_PROVIDERS = set(_MODEL_REGISTRY.keys())
+
+
+# ------------------------------------------------------------------
+# Backend: HuggingFace Serverless Inference
+# ------------------------------------------------------------------
+
+def _create_hf_chat(repo_id: str, temperature: float, max_new_tokens: int):
+    """
+    Instantiates a model via HuggingFace Serverless Inference API.
+    Requires HUGGINGFACEHUB_API_TOKEN in environment.
+    Not available in offline/Docker deployment.
+    """
+    from langchain_huggingface import HuggingFaceEndpoint, ChatHuggingFace
+
+    hf_token = os.getenv("HUGGINGFACEHUB_API_TOKEN")
+    if not hf_token:
+        raise EnvironmentError(
+            "HUGGINGFACEHUB_API_TOKEN not found in .env."
+        )
+
+    endpoint_llm = HuggingFaceEndpoint(
+        repo_id=repo_id,
+        temperature=temperature,
+        max_new_tokens=max_new_tokens,
+        huggingfacehub_api_token=hf_token,
+    )
+
+    return ChatHuggingFace(llm=endpoint_llm)
+
+
+# ------------------------------------------------------------------
+# Backend: Ollama (local, offline-capable)
+# ------------------------------------------------------------------
+
+def _create_ollama_chat(repo_id: str, temperature: float, max_new_tokens: int):
+    """
+    Instantiates a model via a locally running Ollama instance.
+
+    The model served is determined by (in order of priority):
+        1. OLLAMA_MODEL env var  — runtime override, useful for switching
+                                   models without code changes
+        2. repo_id from registry — the default for this provider entry
+
+    Connection target:
+        OLLAMA_BASE_URL env var (default: http://localhost:11434)
+        In Docker Compose this is set to http://ollama:11434
+
+    Requires: pip install langchain-ollama
+    """
+    try:
+        from langchain_ollama import ChatOllama
+    except ImportError:
+        raise ImportError(
+            "langchain-ollama is required for Ollama backend. "
+            "Run: pip install langchain-ollama"
+        )
+
+    base_url        = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+    effective_model = os.getenv("OLLAMA_MODEL", repo_id)
+
+    print(
+        f"[LLM Factory] Ollama — base_url={base_url}  "
+        f"model={effective_model}"
+    )
+
+    return ChatOllama(
+        model=effective_model,
+        temperature=temperature,
+        num_predict=max_new_tokens,
+        base_url=base_url,
+    )
+
+
+# ------------------------------------------------------------------
+# Internal dispatcher
+# ------------------------------------------------------------------
+
+def _create_llm(provider: str, temperature: float, max_new_tokens: int):
+    config = _MODEL_REGISTRY[provider]
+    source = config["source"]
+
+    if source == "hf":
+        return _create_hf_chat(config["repo_id"], temperature, max_new_tokens)
+
+    if source == "ollama":
+        return _create_ollama_chat(config["repo_id"], temperature, max_new_tokens)
+
+    raise ValueError(
+        f"Unknown source '{source}' in registry for provider '{provider}'."
+    )
+
+
+# ------------------------------------------------------------------
+# Public API
+# ------------------------------------------------------------------
+
+def get_llm(temperature: float = 0.2, max_new_tokens: int = 512):
+    """
+    Returns the configured LLM client.
+
+    Reads LLM_PROVIDER from environment (case-insensitive).
+    Valid values:
+        llama   → Llama 3 8B via HuggingFace Serverless (needs internet + HF token)
+        ollama  → Local Ollama instance (offline capable, model set by OLLAMA_MODEL)
+
+    Default: "llama" (preserves local dev behaviour).
+    Docker deployments override this to "ollama" via .env file.
+
+    Fallback: if the configured provider fails and it is not the default
+    "llama", logs a warning and falls back to llama. If llama itself
+    fails, the exception propagates — there is no further fallback.
+    """
+    provider = os.getenv("LLM_PROVIDER", "llama").lower().strip()
+
+    if provider not in _VALID_PROVIDERS:
+        raise ValueError(
+            f"[LLM Factory] Unknown LLM_PROVIDER='{provider}'. "
+            f"Valid options: {sorted(_VALID_PROVIDERS)}"
+        )
+
+    try:
+        print(
+            f"[LLM Factory] Loading "
+            f"{_MODEL_REGISTRY[provider]['display']}..."
+        )
+        return _create_llm(provider, temperature, max_new_tokens)
+
+    except Exception as e:
+        if provider == "llama":
+            raise   # no further fallback from the default
+        print(
+            f"\n[LLM Factory] WARNING: '{provider}' unavailable — "
+            f"falling back to Llama 3.\n"
+            f"  Reason: {type(e).__name__}: {e}\n"
+        )
+        return _create_llm("llama", temperature, max_new_tokens)
