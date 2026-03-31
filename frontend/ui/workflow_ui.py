@@ -1,12 +1,22 @@
 import streamlit as st
 from ui.shared import post_json, API_BASE
-
+import requests as _requests
 
 # Port 8000 serves static files — image URLs from the adapter are
 # relative paths that need this prefix to be renderable in the browser
 def _abs_url(relative_url: str) -> str:
     return f"{API_BASE}{relative_url}"
 
+
+def _fetch_image(url: str):
+    """Fetches image bytes server-side so Docker-internal hostnames resolve."""
+    try:
+        resp = _requests.get(url, timeout=10)
+        if resp.ok:
+            return resp.content
+        return None
+    except Exception:
+        return None
 
 def render_workflow_ui():
     # ------------------------------------------------------------------
@@ -215,9 +225,18 @@ def _render_bb_success(bb_raw: dict) -> None:
         left, right = st.columns(2)
 
         with left:
-            st.image(overlay_url, caption="LIME Overlay", width=300)
+            data = _fetch_image(overlay_url)
+            if data:
+                st.image(data, caption="LIME Overlay", width=300)
+            else:
+                st.caption(f"⚠️ Could not load overlay — URL: `{overlay_url}`")
+
         with right:
-            st.image(heatmap_url, caption="Importance Heatmap", width=300)
+            data = _fetch_image(heatmap_url)
+            if data:
+                st.image(data, caption="Importance Heatmap", width=300)
+            else:
+                st.caption(f"⚠️ Could not load heatmap — URL: `{heatmap_url}`")
 
         st.divider()
 
