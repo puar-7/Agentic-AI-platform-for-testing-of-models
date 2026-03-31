@@ -2,6 +2,7 @@ fastapi
 uvicorn
 python-multipart
 python-dotenv>=1.0.0
+--extra-index-url https://download.pytorch.org/whl/cpu
 torch>=2.0.0
 torchvision>=0.15.0
 faiss-cpu>=1.7.4

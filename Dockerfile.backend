@@ -13,19 +13,23 @@
 
 FROM python:3.11-slim
 
-# ── System dependencies ──────────────────────────────────────
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends \
-        build-essential \
-        curl \
-    && rm -rf /var/lib/apt/lists/*
-
 WORKDIR /app
 
-# ── Python dependencies ──────────────────────────────────────
-# Copy only requirements first for Docker layer caching
+# 1. COPY the correct requirements file FIRST
 COPY requirements_main.txt ./
-RUN pip install --no-cache-dir -r requirements_main.txt
+
+# 2. THEN run the system updates, pip installs, and cleanup all in one step
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends build-essential curl && \
+    pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu && \
+    pip install --no-cache-dir -r requirements_main.txt && \
+    apt-get remove -y build-essential && \
+    apt-get autoremove -y && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir \
+    torch --index-url https://download.pytorch.org/whl/cpu \
+  && pip install --no-cache-dir -r requirements_main.txt
 
 # ── Application source ───────────────────────────────────────
 COPY backend/ ./backend/
@@ -40,7 +44,6 @@ ENV HF_HOME=/app/.cache/huggingface
 ENV SENTENCE_TRANSFORMERS_HOME=/app/.cache/huggingface
 ENV TRANSFORMERS_CACHE=/app/.cache/huggingface
 
-COPY offline_models/huggingface /app/.cache/huggingface
 
 # ── Runtime environment ──────────────────────────────────────
 ENV TRANSFORMERS_OFFLINE=1

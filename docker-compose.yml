@@ -61,6 +61,7 @@ services:
       - TRANSFORMERS_OFFLINE=1
       - HF_DATASETS_OFFLINE=1
     volumes:
+      - ./offline_models/huggingface:/app/.cache/huggingface:ro
       - ./backend/storage/uploads:/app/backend/storage/uploads
       - ./backend/storage/index:/app/backend/storage/index
       - ./backend/storage/shared_workspace:/app/backend/storage/shared_workspace
@@ -83,6 +84,7 @@ services:
       - TORCH_HOME=/app/.cache/torch
       - PYTHONUNBUFFERED=1
     volumes:
+      - ./offline_models/torch:/app/.cache/torch:ro
       - ./backend/storage/shared_workspace:/app/backend/storage/shared_workspace
 
   # ── Frontend (Streamlit UI) ─────────────────────────────────

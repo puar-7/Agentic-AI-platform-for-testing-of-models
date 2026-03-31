@@ -29,7 +29,12 @@ WORKDIR /app
 # ── Python dependencies ──────────────────────────────────────
 # Copy only requirements first for Docker layer caching
 COPY requirements_blackbox.txt ./
-RUN pip install --no-cache-dir -r requirements_blackbox.txt
+
+RUN pip install --no-cache-dir \
+    torch torchvision \
+    --index-url https://download.pytorch.org/whl/cpu \
+  && pip install --no-cache-dir -r requirements_blackbox.txt
+
 
 # ── Application source ───────────────────────────────────────
 COPY backend/ ./backend/
@@ -48,7 +53,7 @@ ENV PYTHONPATH="/app/backend/black_box_core:${PYTHONPATH}"
 #   /app/.cache/torch/facenet-pytorch/20180402-114759-vggface2.pt
 ENV TORCH_HOME=/app/.cache/torch
 
-COPY offline_models/torch /app/.cache/torch
+
 
 # ── Runtime environment ──────────────────────────────────────
 ENV PYTHONUNBUFFERED=1
