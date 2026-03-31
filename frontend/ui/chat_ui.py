@@ -87,9 +87,11 @@ def _render_sources(sources: list) -> None:
         )
 
 
-def _render_upload_result(result: dict) -> None:
+def _show_upload_notification(result: dict) -> None:
     """
-    Renders a structured upload result from the backend.
+    Shows a brief auto-dismissing toast for success.
+    Shows plain expanders (no emojis) only for warnings and failures,
+    which are important enough to stay visible.
     """
     indexed     = result.get("indexed", [])
     duplicates  = result.get("skipped_duplicates", [])
@@ -99,32 +101,32 @@ def _render_upload_result(result: dict) -> None:
 
     label = "ZIP" if source == "zip" else "upload"
 
+    # Success — auto-dismissing toast (disappears after a few seconds)
     if indexed:
-        st.success(f"✅ {len(indexed)} file(s) indexed from {label}.")
+        st.toast(f"{len(indexed)} file(s) indexed from {label}.")
+    elif not duplicates and not unsupported and not failed:
+        st.toast("No files were processed.")
 
-    if not indexed and not duplicates and not unsupported and not failed:
-        st.info("No files were processed.")
-        return
-
+    # Warnings / failures — stay visible because the user needs to act
     if duplicates:
-        with st.expander(f"⏭️ {len(duplicates)} already indexed (skipped)"):
+        with st.expander(f"{len(duplicates)} already indexed (skipped)"):
             for name in duplicates:
-                st.caption(f"• {name}")
+                st.caption(f"- {name}")
 
     if unsupported:
-        with st.expander(f"⚠️ {len(unsupported)} unsupported file type(s) skipped"):
+        with st.expander(f"{len(unsupported)} unsupported file type(s) skipped"):
             for name in unsupported:
-                st.caption(f"• {name}")
+                st.caption(f"- {name}")
 
     if failed:
-        with st.expander(f"❌ {len(failed)} file(s) failed to load"):
+        with st.expander(f"{len(failed)} file(s) failed to load"):
             for item in failed:
                 if isinstance(item, dict):
                     st.caption(
-                        f"• **{item.get('file', '?')}** — {item.get('reason', '')}"
+                        f"- **{item.get('file', '?')}** — {item.get('reason', '')}"
                     )
                 else:
-                    st.caption(f"• {item}")
+                    st.caption(f"- {item}")
 
 
 def render_chat_ui():
@@ -260,9 +262,11 @@ def render_chat_ui():
     # Sidebar — document management
     # ------------------------------------------------------------------
     with st.sidebar:
+        # Drain pending notifications — each rerun shows toasts + any
+        # persistent warning/failure expanders, then clears the queue.
         if st.session_state.last_upload_results:
             for _result in st.session_state.last_upload_results:
-                _render_upload_result(_result)
+                _show_upload_notification(_result)
             st.session_state.last_upload_results = []
 
         st.markdown("#### Document Management")
@@ -306,6 +310,19 @@ def render_chat_ui():
                 progress_bar = st.progress(0)
                 status_text  = st.empty()
 
+                # --------------------------------------------------
+                # Aggregate all per-file responses into one result so
+                # we always show exactly one notification regardless of
+                # how many files were in the batch.
+                # --------------------------------------------------
+                aggregated = {
+                    "source":               "direct",
+                    "indexed":              [],
+                    "skipped_duplicates":   [],
+                    "skipped_unsupported":  [],
+                    "failed":               [],
+                }
+
                 for i, file in enumerate(upload_queue):
                     status_text.text(f"Uploading {file.name}...")
                     files_payload = [
@@ -317,24 +334,39 @@ def render_chat_ui():
 
                         if resp.status_code == 200:
                             result = resp.json()
-                            st.session_state.last_upload_results.append(result)
+                            aggregated["indexed"].extend(result.get("indexed", []))
+                            aggregated["skipped_duplicates"].extend(
+                                result.get("skipped_duplicates", [])
+                            )
+                            aggregated["skipped_unsupported"].extend(
+                                result.get("skipped_unsupported", [])
+                            )
+                            aggregated["failed"].extend(result.get("failed", []))
                             for indexed_name in result.get("indexed", []):
                                 st.session_state.known_files.add(indexed_name)
 
                         elif resp.status_code == 400:
                             err_msg = resp.json().get("detail", "Bad request")
-                            st.error(f"{file.name}: {err_msg}")
+                            aggregated["failed"].append({
+                                "file":   file.name,
+                                "reason": err_msg,
+                            })
                         else:
-                            st.write(f"**{file.name} — Status Code:**", resp.status_code)
-                            st.write("**Content-Type:**", resp.headers.get("Content-Type", "unknown"))
-                            st.code(resp.text[:2000], language="html")
+                            aggregated["failed"].append({
+                                "file":   file.name,
+                                "reason": f"HTTP {resp.status_code}",
+                            })
 
                     except Exception as e:
-                        st.error(f"{file.name}: Failed to reach backend.")
-                        st.code(str(e))
+                        aggregated["failed"].append({
+                            "file":   file.name,
+                            "reason": str(e),
+                        })
 
                     progress_bar.progress((i + 1) / len(upload_queue))
 
+                # Store exactly ONE aggregated result — one notification
+                st.session_state.last_upload_results = [aggregated]
                 status_text.text("Processing complete.")
                 st.session_state.uploader_key += 1
                 st.rerun()
