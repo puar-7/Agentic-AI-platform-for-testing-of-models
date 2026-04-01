@@ -50,16 +50,14 @@ services:
     ports:
       - "8000:8000"
     environment:
-      - LLM_PROVIDER=ollama
-      - OLLAMA_BASE_URL=http://host.docker.internal:11434
-      - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.2:3b}
+      - LLM_PROVIDER=llama
+      - HUGGINGFACEHUB_API_TOKEN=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
       - MONGODB_URI=mongodb://mongo:27017
       - MONGODB_DB=agentic_framework
       - BLACK_BOX_MCP_URL=http://blackbox:8001/mcp/sse
       - HF_HOME=/app/.cache/huggingface
       - SENTENCE_TRANSFORMERS_HOME=/app/.cache/huggingface
-      - TRANSFORMERS_OFFLINE=1
-      - HF_DATASETS_OFFLINE=1
+
     volumes:
       - ./offline_models/huggingface:/app/.cache/huggingface
       - ./backend/storage/uploads:/app/backend/storage/uploads
