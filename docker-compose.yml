@@ -50,8 +50,10 @@ services:
     ports:
       - "8000:8000"
     environment:
-      - LLM_PROVIDER=llama
-      - HUGGINGFACEHUB_API_TOKEN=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
+      - SARVAM_API_KEY=${SARVAM_API_KEY}
+      - SARVAM_MODEL=${SARVAM_MODEL:-sarvam-m}
+      - LLM_PROVIDER=${LLM_PROVIDER}
+      - HUGGINGFACEHUB_API_TOKEN=${HUGGINGFACEHUB_API_TOKEN}
       - MONGODB_URI=mongodb://mongo:27017
       - MONGODB_DB=agentic_framework
       - BLACK_BOX_MCP_URL=http://blackbox:8001/mcp/sse

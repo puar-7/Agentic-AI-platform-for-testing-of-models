@@ -1,4 +1,6 @@
+import re
 from typing import Dict, Any
+
 
 from langchain_core.messages import SystemMessage, HumanMessage
 
@@ -143,8 +145,11 @@ BLACK-BOX RESULT:
 
         response = self.llm.invoke(messages)
 
+
+        
+        content = re.sub(r"<think>.*?</think>", "", response.content, flags=re.DOTALL).strip()
         return {
             "report": {
-                "human_readable": response.content
+                "human_readable": content
             }
         }

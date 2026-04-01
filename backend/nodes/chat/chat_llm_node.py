@@ -1,5 +1,5 @@
 from typing import Dict, List
-
+import re
 from backend.graph.state import GraphState
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage, BaseMessage
 
@@ -114,5 +114,9 @@ Do NOT proactively introduce document information unless explicitly asked."""
         messages.append(HumanMessage(content=user_message_text))
 
         response = self.llm.invoke(messages)
+        # Strip <think>...</think> reasoning block exposed by reasoning models (e.g. sarvam-m)
+        
+        content = re.sub(r"<think>.*?</think>", "", response.content, flags=re.DOTALL).strip()
 
-        return {"chat_response": response.content}
+
+        return {"chat_response": content}
