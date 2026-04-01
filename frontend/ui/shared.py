@@ -15,7 +15,7 @@ def post_json(endpoint: str, payload: dict):
     return requests.post(
         f"{API_BASE}{endpoint}",
         json=payload,
-        timeout=300,
+        timeout=1800,
     )
 
 
@@ -27,5 +27,5 @@ def post_files(endpoint: str, files):
     return requests.post(
         f"{API_BASE}{endpoint}",
         files=files,
-        timeout=300,
+        timeout=1800,
     )
