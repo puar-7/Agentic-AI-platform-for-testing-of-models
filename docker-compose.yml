@@ -3,28 +3,14 @@
 #
 # Services:
 #   mongo     — MongoDB for workflow execution persistence
-#   ollama    — Local LLM server (llama3.2:3b by default)
 #   backend   — FastAPI main service (port 8000)
 #   blackbox  — FastAPI + MCP black-box pipeline (port 8001)
 #   frontend  — Streamlit UI (port 8501)
 #
 # Usage:
-#   docker compose up --build        # Build and start all services
 #   docker compose up -d             # Start in background
 #   docker compose logs -f backend   # Follow logs for a service
 #   docker compose down              # Stop all services
-#
-# First-time setup (needs internet):
-#   docker compose up --build
-#   docker compose exec ollama ollama pull llama3.2:3b
-#
-# To switch Ollama model:
-#   1. Change OLLAMA_MODEL in .env
-#   2. docker compose exec ollama ollama pull <new-model>
-#   3. docker compose restart backend
-#
-# For GPU support, add the override file:
-#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up
 # =============================================================
 
 services:
@@ -42,9 +28,7 @@ services:
 
   # ── Backend (FastAPI — Main Service) ────────────────────────
   backend:
-    build:
-      context: .
-      dockerfile: Dockerfile.backend
+    image: agenticai-backend:latest
     container_name: drdo-backend
     restart: unless-stopped
     ports:
@@ -54,12 +38,12 @@ services:
       - SARVAM_MODEL=${SARVAM_MODEL:-sarvam-m}
       - LLM_PROVIDER=${LLM_PROVIDER}
       - HUGGINGFACEHUB_API_TOKEN=${HUGGINGFACEHUB_API_TOKEN}
+      - HF_TOKEN=${HUGGINGFACEHUB_API_TOKEN}
       - MONGODB_URI=mongodb://mongo:27017
       - MONGODB_DB=agentic_framework
       - BLACK_BOX_MCP_URL=http://blackbox:8001/mcp/sse
       - HF_HOME=/app/.cache/huggingface
       - SENTENCE_TRANSFORMERS_HOME=/app/.cache/huggingface
-
     volumes:
       - ./offline_models/huggingface:/app/.cache/huggingface
       - ./backend/storage/uploads:/app/backend/storage/uploads
@@ -73,9 +57,7 @@ services:
 
   # ── Black-Box Service (FastAPI + MCP) ───────────────────────
   blackbox:
-    build:
-      context: .
-      dockerfile: Dockerfile.blackbox
+    image: agenticai-blackbox:latest
     container_name: drdo-blackbox
     restart: unless-stopped
     ports:
@@ -89,15 +71,14 @@ services:
 
   # ── Frontend (Streamlit UI) ─────────────────────────────────
   frontend:
-    build:
-      context: .
-      dockerfile: Dockerfile.frontend
+    image: agenticai-frontend:latest
     container_name: drdo-frontend
     restart: unless-stopped
     ports:
       - "8501:8501"
     environment:
       - BACKEND_URL=http://backend:8000
+      - TZ=Asia/Kolkata
     depends_on:
       - backend
 

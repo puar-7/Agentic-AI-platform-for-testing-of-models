@@ -72,11 +72,8 @@ class ModelLoader:
             "facenet-pytorch"
         )
         
-        model = InceptionResnetV1(
-            pretrained="vggface2",
-            cache_dir=facenet_cache,
-        )
-        model.eval()
+        model = InceptionResnetV1(pretrained='vggface2').eval()
+        
         model.to(self.device)
         return model
 

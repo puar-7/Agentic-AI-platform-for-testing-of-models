@@ -57,3 +57,5 @@ backend/black_box_core/outputs/
 backend/storage/shared_workspace/storage/jobs/*.json
 
 backend/storage/index/index_metadata.json
+
+drdo_images.tar 
