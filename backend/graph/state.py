@@ -78,6 +78,8 @@ class GraphState(BaseModel):
         description="Structured evaluation summary"
     )
 
+    report_path: Optional[str] = None
+    
     # --- Error handling ---
     error: Optional[str] = Field(
         default=None,

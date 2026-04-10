@@ -1,6 +1,6 @@
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
-
+from backend.api.report_routes import router as report_router
 from backend.api.chat_routes import router as chat_router
 from backend.api.workflow_routes import router as workflow_router
 from backend.api.upload_routes import router as upload_router
@@ -141,6 +141,7 @@ app.include_router(chat_router,     prefix="/chat",    tags=["Chat"])
 app.include_router(workflow_router, prefix="/workflow", tags=["Workflow"])
 app.include_router(upload_router,                       tags=["Documents"])
 app.include_router(clear_router,                        tags=["Documents"])
+app.include_router(report_router)
 
 
 @app.on_event("shutdown")

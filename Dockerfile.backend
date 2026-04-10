@@ -50,7 +50,8 @@ ENV PYTHONUNBUFFERED=1
 # ── Create storage directories ───────────────────────────────
 RUN mkdir -p backend/storage/uploads \
              backend/storage/index \
-             backend/storage/shared_workspace
+             backend/storage/shared_workspace \
+             backend/storage/reports
 
 EXPOSE 8000
 

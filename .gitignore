@@ -59,3 +59,7 @@ backend/storage/shared_workspace/storage/jobs/*.json
 backend/storage/index/index_metadata.json
 
 drdo_images.tar 
+
+# Generated Reports
+backend/storage/reports/*
+!backend/storage/reports/.gitkeep
