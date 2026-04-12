@@ -1,3 +1,4 @@
+import os
 from datetime import datetime, timezone
 from typing import Any
 
@@ -89,5 +90,24 @@ async def run_workflow(request: WorkflowRequest, http_request: Request):
             status_code=400,
             detail=result["error"],
         )
+
+    # ----------------------------------------------------------
+    # Attach report download metadata if a .docx was generated.
+    #
+    # report_path is an absolute filesystem path such as:
+    #   /app/backend/storage/reports/550e8400-...-446655440000.docx
+    #
+    # The report_id is the filename stem (the UUID), which the
+    # GET /report/{report_id} endpoint uses to locate the file.
+    #
+    # If report_path is None (generation failed or was not attempted),
+    # these keys are simply not added — the frontend checks for
+    # report_available before showing the download button.
+    # ----------------------------------------------------------
+    report_path = result.get("report_path")
+    if report_path:
+        report_id = os.path.splitext(os.path.basename(report_path))[0]
+        result["report_available"] = True
+        result["report_id"]        = report_id
 
     return result

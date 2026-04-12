@@ -1,10 +1,11 @@
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
-from backend.api.report_routes import router as report_router
+
 from backend.api.chat_routes import router as chat_router
 from backend.api.workflow_routes import router as workflow_router
 from backend.api.upload_routes import router as upload_router
 from backend.api.clear_routes import router as clear_router
+from backend.api.report_routes import router as report_router   # NEW
 from backend.db.mongo import MongoDB
 
 from backend.services.document_store import DocumentStore
@@ -19,6 +20,9 @@ INDEX_PATH = "backend/storage/index/index.pkl"
 SHARED_OUTPUTS_DIR = os.path.abspath(
     "./backend/storage/shared_workspace/outputs"
 )
+
+# Reports directory — generated .docx files are stored here
+REPORTS_DIR = os.path.abspath("backend/storage/reports")
 
 app = FastAPI(
     title="Agentic Framework Backend",
@@ -132,8 +136,12 @@ def startup_event():
         chat_llm_node=chat_node,
     )
 
+    # Step 5 — Ensure reports directory exists
+    os.makedirs(REPORTS_DIR, exist_ok=True)
+
     print("Unified Graph initialized successfully.")
-    print(f"Static outputs mounted from: {SHARED_OUTPUTS_DIR}\n")
+    print(f"Static outputs mounted from: {SHARED_OUTPUTS_DIR}")
+    print(f"Reports directory ready:     {REPORTS_DIR}\n")
 
 
 # Register routes
@@ -141,7 +149,7 @@ app.include_router(chat_router,     prefix="/chat",    tags=["Chat"])
 app.include_router(workflow_router, prefix="/workflow", tags=["Workflow"])
 app.include_router(upload_router,                       tags=["Documents"])
 app.include_router(clear_router,                        tags=["Documents"])
-app.include_router(report_router)
+app.include_router(report_router,                       tags=["Reports"])   # NEW
 
 
 @app.on_event("shutdown")

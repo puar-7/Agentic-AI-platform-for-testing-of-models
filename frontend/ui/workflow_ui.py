@@ -1,6 +1,7 @@
 import streamlit as st
 from ui.shared import post_json, API_BASE
 import requests as _requests
+from typing import Optional
 
 # Port 8000 serves static files — image URLs from the adapter are
 # relative paths that need this prefix to be renderable in the browser
@@ -17,6 +18,25 @@ def _fetch_image(url: str):
         return None
     except Exception:
         return None
+
+
+def _fetch_report_bytes(report_id: str) -> Optional[bytes]:
+    """
+    Fetch the generated .docx report from the backend.
+
+    Returns raw bytes on success, None on any failure.
+    Called once per render when a report is available — the file is
+    typically < 5 MB so the latency is acceptable.
+    """
+    try:
+        url  = f"{API_BASE}/report/{report_id}"
+        resp = _requests.get(url, timeout=15)
+        if resp.ok:
+            return resp.content
+        return None
+    except Exception:
+        return None
+
 
 def render_workflow_ui():
     # ------------------------------------------------------------------
@@ -128,6 +148,31 @@ def _render_workflow_result(result: dict) -> None:
     identically on a fresh run and on any subsequent rerun.
     """
     st.success("Workflow completed successfully.")
+
+    # ── Download button (shown before detail sections for prominence) ──
+    if result.get("report_available") and result.get("report_id"):
+        report_id    = result["report_id"]
+        report_bytes = _fetch_report_bytes(report_id)
+
+        if report_bytes:
+            st.download_button(
+                label     = "📥 Download Evaluation Report (.docx)",
+                data      = report_bytes,
+                file_name = "xai_evaluation_report.docx",
+                mime      = (
+                    "application/vnd.openxmlformats-officedocument"
+                    ".wordprocessingml.document"
+                ),
+                help=(
+                    "Download the full structured report including configuration, "
+                    "metrics table, explainability visualisations, and LLM analysis."
+                ),
+            )
+        else:
+            st.caption(
+                "⚠️ Report file could not be fetched from the server. "
+                "The text report below is still available."
+            )
 
     # ── White-box result ──────────────────────────────────────────────
     if result.get("white_box_result"):

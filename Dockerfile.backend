@@ -6,6 +6,7 @@
 #   - Workflow orchestration (LangGraph)
 #   - Document upload / indexing
 #   - Static file serving for LIME outputs
+#   - Structured .docx report generation (python-docx)
 #
 # Pre-bakes the sentence-transformers embedding model so the
 # container never needs internet at runtime.
@@ -19,6 +20,7 @@ WORKDIR /app
 COPY requirements_main.txt ./
 
 # 2. THEN run the system updates, pip installs, and cleanup all in one step
+#    python-docx is included in requirements_main.txt and installed here.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends build-essential curl && \
     pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu && \
@@ -48,6 +50,7 @@ ENV TRANSFORMERS_CACHE=/app/.cache/huggingface
 ENV PYTHONUNBUFFERED=1
 
 # ── Create storage directories ───────────────────────────────
+# backend/storage/reports is new — stores generated .docx files.
 RUN mkdir -p backend/storage/uploads \
              backend/storage/index \
              backend/storage/shared_workspace \

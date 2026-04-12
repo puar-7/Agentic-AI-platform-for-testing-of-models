@@ -73,13 +73,19 @@ class GraphState(BaseModel):
         description="Structured workflow report"
     )
 
+    report_path: Optional[str] = Field(
+        default=None,
+        description=(
+            "Absolute filesystem path to the generated .docx report file. "
+            "None if report generation was not attempted or failed."
+        )
+    )
+
     evaluation: Optional[Dict[str, Any]] = Field(
         default=None,
         description="Structured evaluation summary"
     )
 
-    report_path: Optional[str] = None
-    
     # --- Error handling ---
     error: Optional[str] = Field(
         default=None,

@@ -1,29 +1,61 @@
-from fastapi import APIRouter, HTTPException
-from fastapi.responses import FileResponse
+"""
+backend/api/report_routes.py
+
+Provides a single GET endpoint to download a generated .docx report.
+
+The report_id is the UUID stem of the filename stored in
+backend/storage/reports/{report_id}.docx.
+
+Security: report_id is sanitised to prevent path traversal.
+"""
+
 import os
 
-router = APIRouter(prefix="/report", tags=["Reports"])
+from fastapi import APIRouter, HTTPException
+from fastapi.responses import FileResponse
 
-REPORTS_DIR = "backend/storage/reports"
+from backend.services.report_builder import REPORTS_DIR
 
-@router.get("/{report_id}")
-async def download_report(report_id: str):
+router = APIRouter()
+
+
+@router.get("/report/{report_id}")
+def download_report(report_id: str) -> FileResponse:
     """
-    Downloads a generated .docx report.
+    Download a previously generated .docx evaluation report.
+
+    Args:
+        report_id: The UUID string returned in the workflow response
+                   under the key ``report_id``.
+
+    Returns:
+        The .docx file as an attachment.
+
+    Raises:
+        400 if report_id contains path-traversal characters.
+        404 if no report file exists for this report_id.
     """
-    # PHASE 1 STUB: Return a 404 so we know the route works but is inactive
-    raise HTTPException(
-        status_code=404, 
-        detail="Report generation not yet active."
+    # Sanitise — reject any report_id that tries to traverse paths
+    if any(c in report_id for c in ("/", "\\", "..", ":")):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid report ID.",
+        )
+
+    file_path = os.path.join(REPORTS_DIR, f"{report_id}.docx")
+
+    if not os.path.isfile(file_path):
+        raise HTTPException(
+            status_code=404,
+            detail=f"Report '{report_id}' not found. "
+                   "It may not have been generated yet, or may have expired.",
+        )
+
+    return FileResponse(
+        path=file_path,
+        media_type=(
+            "application/vnd.openxmlformats-officedocument"
+            ".wordprocessingml.document"
+        ),
+        filename=f"xai_evaluation_report_{report_id}.docx",
     )
-    
-    # --- Future Phase Implementation ---
-    # file_path = os.path.join(REPORTS_DIR, report_id)
-    # if not os.path.exists(file_path):
-    #     raise HTTPException(status_code=404, detail="Report not found")
-    # 
-    # return FileResponse(
-    #     path=file_path, 
-    #     filename=report_id, 
-    #     media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-    # )
