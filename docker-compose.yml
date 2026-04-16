@@ -2,15 +2,22 @@
 # Docker Compose — Agentic AI Framework (Offline Deployment)
 #
 # Services:
-#   mongo     — MongoDB for workflow execution persistence
-#   backend   — FastAPI main service (port 8000)
-#   blackbox  — FastAPI + MCP black-box pipeline (port 8001)
-#   frontend  — Streamlit UI (port 8501)
+#   mongo          — MongoDB for workflow execution persistence
+#   redis          — Celery broker + result backend
+#   backend        — FastAPI main service (port 8000)
+#   blackbox       — FastAPI + MCP black-box pipeline (port 8001)
+#   celery-worker  — Celery worker for heavy ML pipeline
+#   flower         — Celery task dashboard (port 5555)
+#   frontend       — Streamlit UI (port 8501)
 #
 # Usage:
-#   docker compose up -d             # Start in background
-#   docker compose logs -f backend   # Follow logs for a service
-#   docker compose down              # Stop all services
+#   docker compose up -d                    # Start all services
+#   docker compose logs -f celery-worker    # Watch pipeline progress
+#   docker compose down                     # Stop all services
+#
+# Flower dashboard: http://localhost:5555
+#   Default credentials: admin / drdo2024
+#   Override via .env: FLOWER_USER, FLOWER_PASSWORD
 # =============================================================
 
 services:
@@ -24,6 +31,26 @@ services:
       - "27017:27017"
     volumes:
       - mongo_data:/data/db
+
+
+  # ── Redis (Celery broker + result backend) ───────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: drdo-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: >
+      redis-server
+      --appendonly yes
+      --appendfsync everysec
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
 
   # ── Backend (FastAPI — Main Service) ────────────────────────
@@ -54,6 +81,9 @@ services:
     depends_on:
       mongo:
         condition: service_started
+      redis:
+        condition: service_healthy
+
 
   # ── Black-Box Service (FastAPI + MCP) ───────────────────────
   blackbox:
@@ -65,9 +95,81 @@ services:
     environment:
       - TORCH_HOME=/app/.cache/torch
       - PYTHONUNBUFFERED=1
+      - REDIS_URL=redis://redis:6379/0
     volumes:
       - ./offline_models/torch:/app/.cache/torch
       - ./backend/storage/shared_workspace:/app/backend/storage/shared_workspace
+    depends_on:
+      redis:
+        condition: service_healthy
+
+
+  # ── Celery Worker ────────────────────────────────────────────
+  # Uses the SAME image as blackbox — it runs the same ML pipeline code.
+  # Only the entrypoint (command) differs.
+  #
+  # KEY FIX: Use -A backend.celery_app:celery_app (explicit object reference)
+  # instead of -A backend.celery_app to avoid ambiguity.
+  #
+  # CRITICAL FLAGS:
+  #   --concurrency=1       One task at a time — safe_workspace() uses
+  #                         os.chdir() which is process-wide.
+  #   --max-tasks-per-child=1
+  #                         Restart worker after each task — clean state.
+  #   -Q celery             Consume only from the default queue.
+  celery-worker:
+    image: agenticai-blackbox:latest
+    container_name: drdo-celery-worker
+    restart: unless-stopped
+    command: >
+      celery -A backend.celery_app:celery_app worker
+      --loglevel=info
+      --concurrency=1
+      --max-tasks-per-child=1
+      -Q celery
+    environment:
+      - TORCH_HOME=/app/.cache/torch
+      - PYTHONUNBUFFERED=1
+      - REDIS_URL=redis://redis:6379/0
+      # PYTHONPATH ensures backend.* imports resolve from /app
+      - PYTHONPATH=/app
+    volumes:
+      - ./offline_models/torch:/app/.cache/torch
+      - ./backend/storage/shared_workspace:/app/backend/storage/shared_workspace
+    depends_on:
+      redis:
+        condition: service_healthy
+
+
+  # ── Flower (Celery Task Dashboard) ──────────────────────────
+  # KEY FIX: Use mher/flower with celery -A pointing at your app.
+  # The standalone `celery flower --broker=...` approach (no -A flag)
+  # only sees built-in tasks because it never imports your app.
+  #
+  # We use the blackbox image here (not mher/flower) so Flower can
+  # import backend.celery_app and see your registered tasks.
+  #
+  # Accessible at http://localhost:5555  (no url_prefix — simpler)
+  flower:
+    image: agenticai-blackbox:latest
+    container_name: drdo-flower
+    restart: unless-stopped
+    ports:
+      - "5555:5555"
+    command: >
+      celery -A backend.celery_app:celery_app flower
+      --port=5555
+      --basic_auth=${FLOWER_USER:-admin}:${FLOWER_PASSWORD:-drdo2024}
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - PYTHONUNBUFFERED=1
+      - PYTHONPATH=/app
+    volumes:
+      - ./backend/storage/shared_workspace:/app/backend/storage/shared_workspace
+    depends_on:
+      redis:
+        condition: service_healthy
+
 
   # ── Frontend (Streamlit UI) ─────────────────────────────────
   frontend:
@@ -82,6 +184,9 @@ services:
     depends_on:
       - backend
 
+
 volumes:
   mongo_data:
     name: drdo_mongo_data
+  redis_data:
+    name: drdo_redis_data

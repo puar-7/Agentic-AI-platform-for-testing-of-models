@@ -136,7 +136,18 @@ class DatasetLoader:
         self.model_name = model_name.upper()
         self.batch_size = batch_size
         self.shuffle = shuffle
-        self.num_workers = num_workers or min(4, os.cpu_count())
+        import multiprocessing
+        if multiprocessing.current_process().daemon:
+            # Running inside a Celery worker (daemon process).
+            # Daemon processes cannot spawn child processes.
+            # num_workers=0 forces DataLoader to load data in the main thread.
+            self.num_workers = 0
+        elif num_workers is not None:
+            # Caller explicitly passed a value (including 0) — respect it.
+            self.num_workers = num_workers
+        else:
+            # Normal non-daemon context: use multiple workers for speed.
+            self.num_workers = min(4, os.cpu_count())
 
         self.dataset_path = self._resolve_dataset_path()
         self.transform = self._get_transform()
@@ -202,12 +213,12 @@ class DatasetLoader:
         dataset.samples = dataset.samples[:50] # Limit to 50 images for testing
 
         dataloader = DataLoader(
-            dataset,
-            batch_size=self.batch_size,
-            shuffle=self.shuffle,
-            num_workers=self.num_workers,
-            pin_memory=torch.cuda.is_available(),
-            drop_last=False
-        )
-
+    dataset,
+    batch_size=self.batch_size,
+    shuffle=self.shuffle,
+    num_workers=self.num_workers,
+    pin_memory=torch.cuda.is_available() and self.num_workers > 0,
+    # pin_memory with num_workers=0 gives a warning and no benefit
+    drop_last=False
+)
         return dataloader, dataset

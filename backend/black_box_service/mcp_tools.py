@@ -3,24 +3,40 @@
 # Exposes the black-box pipeline as three MCP tools.
 # Pure interface layer — no ML pipeline code lives here.
 #
-# Change from previous version:
-#   _build_lock added to prevent two simultaneous builds from
-#   fighting over os.chdir() inside adapter.safe_workspace().
-#   The lock is held from the moment the background thread starts
-#   until run_blackbox_build() returns (success or failure).
-#   A second caller receives an immediate "rejected" response
-#   rather than hanging or corrupting the first build's state.
+# Changes from original version:
+#   - _build_lock (threading.Lock) REMOVED.
+#     Concurrency control is now a Redis SETNX lock — survives restarts,
+#     visible across processes, atomically set-if-not-exists.
+#
+#   - run_build now:
+#       1. Checks Redis for an active build (non-blocking)
+#       2. Acquires Redis lock with a temp placeholder (atomic)
+#       3. Dispatches run_blackbox_pipeline.delay() (Celery)
+#       4. Updates lock to real task_id
+#       5. Registers task_id so get_job_status can detect PENDING vs unknown
+#
+#   - get_job_status now reads AsyncResult(task_id) from Celery/Redis
+#     instead of reading a JSON file from disk.
+#
+#   - run_inference is UNCHANGED.
 
 import os
-import uuid
-import threading
 
+from celery.result import AsyncResult
 from fastmcp import FastMCP
 
-from .adapter import (
-    run_blackbox_build,
-    run_blackbox_inference,
-    read_job,
+from backend.celery_app import celery_app
+from backend.black_box_service.adapter import run_blackbox_inference
+from backend.black_box_service.redis_utils import (
+    acquire_build_lock,
+    update_build_lock,
+    release_build_lock,
+    get_active_task_id,
+    register_task,
+    get_redis_client,
+    get_task_status_dict,
+    BUILD_LOCK_KEY,
+    BUILD_LOCK_TTL,
 )
 
 # Must match WORKSPACE_DIR in server.py
@@ -39,20 +55,6 @@ mcp = FastMCP(
     ),
 )
 
-# ----------------------------------------------------------
-# Concurrency guard
-#
-# adapter.safe_workspace() calls os.chdir(), which is process-wide.
-# Two concurrent builds would race on the working directory and
-# corrupt each other's relative path resolution.
-#
-# Non-blocking acquire: the second caller gets a clear rejection
-# immediately rather than queuing silently or hanging.
-# The lock is released in _run_and_release() inside the thread,
-# after the pipeline finishes (success or failure).
-# ----------------------------------------------------------
-_build_lock = threading.Lock()
-
 
 # ----------------------------------------------------------
 # Tool 1 — run_build
@@ -66,69 +68,121 @@ def run_build(
     explainer: str,
 ) -> dict:
     """
-    Start the full black-box build pipeline as a background job.
+    Start the full black-box build pipeline as a background Celery job.
 
     Steps fired in the background:
         embedding extraction → FAISS indexing → evaluation → LIME explanations
 
-    Returns a job_id immediately. The pipeline may take several minutes.
+    Returns a job_id immediately. The pipeline may take 10–30 minutes.
     Poll get_job_status with this job_id to track progress.
 
-    Only one build may run at a time. A second concurrent call will be
-    rejected with status "rejected" — wait for the current build to
-    complete before starting a new one.
+    Only one build may run at a time. A second concurrent call returns
+    status "rejected" with the active_job_id — poll that instead of
+    starting a new build.
+
+    Concurrency control uses a Redis SETNX lock (not a threading.Lock)
+    so it survives service restarts and is visible across processes.
     """
-    # Non-blocking acquire — reject immediately if another build is running
-    if not _build_lock.acquire(blocking=False):
+    # Lazy import avoids circular import at module load time.
+    # (tasks.py imports from adapter.py which imports from this file's
+    # sibling modules — lazy import breaks the cycle at runtime.)
+    from backend.black_box_service.tasks import run_blackbox_pipeline
+
+    # ----------------------------------------------------------
+    # Step 1 — Non-blocking check: is another build running?
+    #
+    # This is a fast-path rejection before attempting lock acquisition.
+    # Not strictly necessary (acquire_build_lock handles the real race),
+    # but gives a cleaner error message with the active_job_id included.
+    # ----------------------------------------------------------
+    active_task_id = get_active_task_id()
+    if active_task_id:
         return {
             "status": "rejected",
             "message": (
                 "A build is already in progress. "
-                "Poll get_job_status with the existing job_id "
+                "Poll get_job_status with the existing job_id, "
                 "or wait for it to complete before starting a new build."
             ),
+            "active_job_id": active_task_id,
         }
 
-    job_id = str(uuid.uuid4())
+    # ----------------------------------------------------------
+    # Step 2 — Atomic lock acquisition
+    #
+    # SET NX EX: set key only if it doesn't exist, with TTL.
+    # Atomic at the Redis level — no race condition possible.
+    # We use a temporary placeholder so that even if dispatch fails
+    # below, any concurrent caller sees the lock as held.
+    # ----------------------------------------------------------
+    if not acquire_build_lock(placeholder="acquiring"):
+        # Another request acquired the lock between our check and here.
+        active_task_id = get_active_task_id()
+        return {
+            "status": "rejected",
+            "message": (
+                "A build started concurrently. "
+                "Poll get_job_status with the existing job_id."
+            ),
+            "active_job_id": active_task_id or "unknown",
+        }
+
+    # ----------------------------------------------------------
+    # Step 3 — Dispatch Celery task
+    #
+    # .delay() is asynchronous — returns immediately with a task
+    # handle. The task is placed in the Redis queue and picked up
+    # by the Celery worker (running as a separate Docker service).
+    # ----------------------------------------------------------
+    try:
+        task = run_blackbox_pipeline.delay(
+            dataset_name=dataset_name,
+            model_name=model_name,
+            similarity=similarity,
+            explainer=explainer,
+        )
+        task_id = task.id
+
+    except Exception as e:
+        # Dispatch failed (e.g. Redis unreachable) — release lock
+        # so the caller can retry rather than being permanently blocked.
+        release_build_lock()
+        print(f"[MCP:run_build] Dispatch failed: {e}")
+        return {
+            "status": "failed",
+            "message": f"Failed to dispatch build task: {type(e).__name__}: {e}",
+        }
+
+    # ----------------------------------------------------------
+    # Step 4 — Update lock with real task_id
+    #
+    # Now that we have the Celery-assigned task_id, replace the
+    # "acquiring" placeholder so get_active_task_id() returns
+    # the real job_id that callers can poll.
+    # ----------------------------------------------------------
+    update_build_lock(task_id)
+
+    # ----------------------------------------------------------
+    # Step 5 — Register task_id
+    #
+    # Celery returns PENDING for both "task is queued" and "unknown
+    # task ID". We add the task_id to our known-tasks Redis set so
+    # get_job_status can distinguish them.
+    # ----------------------------------------------------------
+    register_task(task_id)
 
     print(
-        f"[MCP:run_build] Starting job_id={job_id} | "
+        f"[MCP:run_build] Dispatched — task_id={task_id} | "
         f"dataset={dataset_name} model={model_name} "
         f"similarity={similarity} explainer={explainer}"
     )
 
-    def _run_and_release():
-        """
-        Runs the pipeline and releases the lock regardless of outcome.
-        Wrapping in try/finally ensures the lock is always released,
-        even if run_blackbox_build raises an unhandled exception
-        (which it shouldn't — it catches internally — but we guard anyway).
-        """
-        try:
-            run_blackbox_build(
-                workspace_dir=WORKSPACE_DIR,
-                job_id=job_id,
-                dataset_name=dataset_name,
-                model_name=model_name,
-                similarity=similarity,
-                explainer=explainer,
-            )
-        finally:
-            _build_lock.release()
-            print(f"[MCP:run_build] Lock released — job_id={job_id}")
-
-    thread = threading.Thread(
-        target=_run_and_release,
-        daemon=True,   # thread dies with the process — no orphan jobs
-    )
-    thread.start()
-
     return {
         "status":  "processing",
-        "job_id":  job_id,
+        "job_id":  task_id,
         "message": (
-            "Build started in background. "
-            f"Poll get_job_status with job_id='{job_id}'."
+            f"Build started in background. "
+            f"Poll get_job_status with job_id='{task_id}'."
         ),
     }
 
@@ -142,28 +196,17 @@ def get_job_status(job_id: str) -> dict:
     """
     Return the current status of a build job.
 
+    Reads from Celery's Redis result backend via AsyncResult.
+    No file I/O — status is always in Redis.
+
     Possible status values:
-        processing  — pipeline is still running
+        processing  — pipeline is queued or actively running
         completed   — pipeline finished; metrics and image URLs included
         failed      — pipeline crashed; error message included
-        not_found   — job file does not exist yet (race on startup) or
-                      the job_id is wrong
-        rejected    — build was rejected because another was in progress
+        not_found   — job_id was never registered or has expired (24h)
     """
-    job_data = read_job(WORKSPACE_DIR, job_id)
-
-    if job_data is None:
-        return {
-            "status":  "not_found",
-            "job_id":  job_id,
-            "message": (
-                "Job file not found. "
-                "It may not have been written yet if polled immediately "
-                "after run_build."
-            ),
-        }
-
-    return job_data
+    async_result = AsyncResult(job_id, app=celery_app)
+    return get_task_status_dict(async_result, job_id)
 
 
 # ----------------------------------------------------------

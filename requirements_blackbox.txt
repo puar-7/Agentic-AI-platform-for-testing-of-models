@@ -13,5 +13,21 @@ matplotlib
 tqdm
 scikit-image
 facenet-pytorch
-httpx
 fastmcp>=0.4.0
+
+# ------------------------------------------------------------------
+# Celery + Redis — distributed task queue (replaces threading.Thread)
+# ------------------------------------------------------------------
+# celery[redis] installs both the core Celery package and the Redis
+# transport/backend. The [redis] extra pulls in the redis-py client.
+celery[redis]>=5.3.0
+
+# Redis Python client — used directly in redis_utils.py for
+# the build lock (SETNX) and known-tasks registry (SADD/SISMEMBER).
+redis>=5.0.0
+
+# Flower — web-based Celery task monitoring dashboard (port 5555).
+# Installed in the blackbox image so it can be run from the same
+# container if needed, but in Docker Compose it runs as a separate
+# service using the mher/flower image.
+flower>=2.0.0
