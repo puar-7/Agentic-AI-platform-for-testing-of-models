@@ -3,19 +3,18 @@ backend/api/server.py
 
 FastAPI application entry point.
 
-Changes from original:
-    - CORS middleware for React frontend (configurable origins).
-    - User store (UserStore) initialised from MongoDB at startup.
-    - Chat store (ChatStore) initialised from MongoDB at startup.
-    - Session document store manager (SessionDocumentStoreManager) created.
-    - Auth routes registered at /auth.
-    - Chat session routes registered at /chat.
-    - Model routes registered at root.
-    - Workflow history routes registered at /workflow.
-    - MongoDB database object exposed via app.state.mongo_db for
-      direct collection access by workflow_history_routes.
-    - All existing functionality (plugins, document store, graph,
-      reports, outputs) is preserved unchanged.
+Changes from previous version:
+    - DocumentMetadataStore imported and initialised at startup.
+      Replaces the flat index_metadata.json for global document tracking.
+      Stored in app.state.doc_metadata_store.
+
+    - LocalRetrieverNode now receives both shared_document_store and
+      session_doc_manager so it can resolve the correct store per request
+      without any app.state mutation.
+
+    - All other startup steps (auth, chat store, plugin store, document
+      store, session manager, unified graph, reports, CORS, routes) are
+      preserved unchanged.
 """
 
 from fastapi import FastAPI
@@ -30,17 +29,18 @@ from backend.api.clear_routes     import router as clear_router
 from backend.api.report_routes    import router as report_router
 from backend.api.plugin_routes    import router as plugin_router
 
-# --- NEW route imports ---
-from backend.api.auth_routes           import router as auth_router
-from backend.api.chat_session_routes   import router as chat_session_router
-from backend.api.model_routes          import router as model_router
+# --- Auth / session / model routes ---
+from backend.api.auth_routes             import router as auth_router
+from backend.api.chat_session_routes     import router as chat_session_router
+from backend.api.model_routes            import router as model_router
 from backend.api.workflow_history_routes import router as workflow_history_router
 
 # --- DB imports ---
-from backend.db.mongo        import MongoDB
-from backend.db.plugin_store import PluginStore
-from backend.db.user_store   import UserStore
-from backend.db.chat_store   import ChatStore
+from backend.db.mongo                  import MongoDB
+from backend.db.plugin_store           import PluginStore
+from backend.db.user_store             import UserStore
+from backend.db.chat_store             import ChatStore
+from backend.db.document_metadata_store import DocumentMetadataStore   # NEW
 
 # --- Service imports ---
 from backend.services.document_store           import DocumentStore
@@ -62,22 +62,25 @@ REPORTS_DIR = os.path.abspath("backend/storage/reports")
 app = FastAPI(
     title="Agentic Framework Backend",
     version="0.2.0",
-    description="Multi-user agentic AI framework with JWT auth, session management, and dynamic plugins.",
+    description=(
+        "Multi-user agentic AI framework with JWT auth, session management, "
+        "and dynamic plugins."
+    ),
 )
 
 
 # ------------------------------------------------------------------
-# CORS — allow React frontend to communicate with the backend.
-#
-# In dev the React app typically runs on localhost:3000 or :5173.
-# In production the frontend is served from the same origin or a
-# known domain. Override via CORS_ORIGINS env var (comma-separated).
+# CORS
 # ------------------------------------------------------------------
 _cors_origins_env = os.getenv("CORS_ORIGINS", "").strip()
 _cors_origins = (
     [o.strip() for o in _cors_origins_env.split(",") if o.strip()]
     if _cors_origins_env
-    else ["http://localhost:3000", "http://localhost:5173", "http://localhost:8501"]
+    else [
+        "http://localhost:3000",
+        "http://localhost:5173",
+        "http://localhost:8501",
+    ]
 )
 
 app.add_middleware(
@@ -90,7 +93,7 @@ app.add_middleware(
 
 
 # ------------------------------------------------------------------
-# Static file mount (unchanged)
+# Static file mount
 # ------------------------------------------------------------------
 os.makedirs(SHARED_OUTPUTS_DIR, exist_ok=True)
 app.mount(
@@ -101,7 +104,7 @@ app.mount(
 
 
 # ------------------------------------------------------------------
-# MongoDB connection (unchanged)
+# MongoDB connection
 # ------------------------------------------------------------------
 MONGO_URI = os.getenv("MONGODB_URI", "mongodb://localhost:27017")
 MONGO_DB  = os.getenv("MONGODB_DB",  "agentic_framework")
@@ -165,14 +168,10 @@ def startup_event():
 
     # Step 2 — MongoDB
     mongodb.connect()
-    app.state.mongodb = mongodb
+    app.state.mongodb  = mongodb
+    app.state.mongo_db = mongodb.db   # raw pymongo Database for direct access
 
-    # Expose raw pymongo Database for direct access (workflow_history_routes)
-    app.state.mongo_db = mongodb.db
-
-    # ──────────────────────────────────────────────────────────────
-    # Step 3 — User store (NEW)
-    # ──────────────────────────────────────────────────────────────
+    # ── Step 3 — User store ────────────────────────────────────────
     app.state.user_store = None
     if mongodb.db is not None:
         try:
@@ -185,9 +184,7 @@ def startup_event():
                 "Auth features will be unavailable this session."
             )
 
-    # ──────────────────────────────────────────────────────────────
-    # Step 4 — Chat store (NEW)
-    # ──────────────────────────────────────────────────────────────
+    # ── Step 4 — Chat store ────────────────────────────────────────
     app.state.chat_store = None
     if mongodb.db is not None:
         try:
@@ -200,9 +197,7 @@ def startup_event():
                 "Chat persistence will be unavailable this session."
             )
 
-    # ──────────────────────────────────────────────────────────────
-    # Step 5 — Plugin store (unchanged)
-    # ──────────────────────────────────────────────────────────────
+    # ── Step 5 — Plugin store ──────────────────────────────────────
     plugin_store = None
     if mongodb.db is not None:
         try:
@@ -217,80 +212,96 @@ def startup_event():
 
     app.state.plugin_store = plugin_store
 
-    # ──────────────────────────────────────────────────────────────
-    # Step 6 — Document store (unchanged)
-    # ──────────────────────────────────────────────────────────────
+    # ── Step 6 — Document metadata store (NEW) ─────────────────────
+    # Replaces index_metadata.json with a MongoDB collection.
+    # Tracks which files have been indexed into the global shared store.
+    app.state.doc_metadata_store = None
+    if mongodb.db is not None:
+        try:
+            app.state.doc_metadata_store = DocumentMetadataStore(mongodb.db)
+            print("[DocMetadataStore] Global document metadata store initialised.")
+        except Exception as exc:
+            print(
+                f"[DocMetadataStore] WARNING: Could not initialise metadata store: "
+                f"{type(exc).__name__}: {exc}. "
+                "Upload deduplication will be disabled this session."
+            )
+
+    # ── Step 7 — Global document store ────────────────────────────
     if os.path.exists(INDEX_PATH):
-        print("Loading Document Store...")
+        print("[DocumentStore] Loading persisted index from disk...")
         store = DocumentStore.load(INDEX_PATH)
     else:
-        print("No index found. Initialising empty store.")
+        print("[DocumentStore] No index found. Initialising empty store.")
         store = DocumentStore()
 
     app.state.document_store = store
 
-    # ──────────────────────────────────────────────────────────────
-    # Step 7 — Session document store manager (NEW)
-    # ──────────────────────────────────────────────────────────────
+    # ── Step 8 — Session document store manager ────────────────────
     app.state.session_doc_manager = SessionDocumentStoreManager()
     print("[SessionDocStore] Ephemeral session store manager initialised.")
 
-    # ──────────────────────────────────────────────────────────────
-    # Step 8 — Nodes and graph (unchanged)
-    # ──────────────────────────────────────────────────────────────
-    retriever  = LocalRetrieverNode(store)
-    llm        = get_llm()
-    chat_node  = ChatLLMNode(llm)
-
-    app.state.unified_graph = UnifiedGraph(
-        retriever_node=retriever,
-        chat_llm_node=chat_node,
-        plugin_store=plugin_store,
+    # ── Step 9 — Nodes and graph ───────────────────────────────────
+    #
+    # LocalRetrieverNode now receives BOTH the global shared store AND
+    # the session_doc_manager so it can resolve the correct store per
+    # request from GraphState — no app.state mutation is ever needed.
+    retriever = LocalRetrieverNode(
+        shared_document_store = store,
+        session_doc_manager   = app.state.session_doc_manager,
     )
 
-    # Step 9 — Ensure reports directory exists (unchanged)
+    llm       = get_llm()
+    chat_node = ChatLLMNode(llm)
+
+    app.state.unified_graph = UnifiedGraph(
+        retriever_node = retriever,
+        chat_llm_node  = chat_node,
+        plugin_store   = plugin_store,
+    )
+
+    # Step 10 — Ensure reports directory exists
     os.makedirs(REPORTS_DIR, exist_ok=True)
 
-    # ──────────────────────────────────────────────────────────────
-    # Startup summary
-    # ──────────────────────────────────────────────────────────────
-    print("\n" + "=" * 55)
+    # ── Startup summary ─────────────────────────────────────────────
+    print("\n" + "=" * 60)
     print("  Agentic Framework Backend — Startup Complete")
-    print("=" * 55)
-    print(f"  Unified Graph:       initialised")
-    print(f"  Static outputs:      {SHARED_OUTPUTS_DIR}")
-    print(f"  Reports directory:   {REPORTS_DIR}")
-    print(f"  User store:          {'active' if app.state.user_store else 'unavailable'}")
-    print(f"  Chat store:          {'active' if app.state.chat_store else 'unavailable'}")
-    print(f"  Plugin registry:     {'active' if plugin_store else 'unavailable'}")
-    print(f"  Session doc manager: active")
-    print(f"  CORS origins:        {_cors_origins}")
-    print("=" * 55 + "\n")
+    print("=" * 60)
+    print(f"  Unified Graph:        initialised")
+    print(f"  Static outputs:       {SHARED_OUTPUTS_DIR}")
+    print(f"  Reports directory:    {REPORTS_DIR}")
+    print(f"  User store:           {'active' if app.state.user_store else 'unavailable'}")
+    print(f"  Chat store:           {'active' if app.state.chat_store else 'unavailable'}")
+    print(f"  Plugin registry:      {'active' if plugin_store else 'unavailable'}")
+    print(f"  Doc metadata store:   {'active' if app.state.doc_metadata_store else 'unavailable'}")
+    print(f"  Session doc manager:  active")
+    print(f"  CORS origins:         {_cors_origins}")
+    print("=" * 60 + "\n")
 
 
 # ------------------------------------------------------------------
 # Register routes
 # ------------------------------------------------------------------
 
-# Auth (public — no prefix prefix overlap)
+# Auth
 app.include_router(auth_router,              prefix="/auth",     tags=["Auth"])
 
-# Models listing
+# Models
 app.include_router(model_router,                                 tags=["Models"])
 
-# Chat — messaging + session management
+# Chat
 app.include_router(chat_router,              prefix="/chat",     tags=["Chat"])
 app.include_router(chat_session_router,      prefix="/chat",     tags=["Chat Sessions"])
 
-# Documents — upload + clear
+# Documents
 app.include_router(upload_router,                                tags=["Documents"])
 app.include_router(clear_router,                                 tags=["Documents"])
 
-# Workflow — execution + history
+# Workflow
 app.include_router(workflow_router,          prefix="/workflow",  tags=["Workflow"])
 app.include_router(workflow_history_router,  prefix="/workflow",  tags=["Workflow History"])
 
-# Reports + Plugins (unchanged)
+# Reports + Plugins
 app.include_router(report_router,                                tags=["Reports"])
 app.include_router(plugin_router,                                tags=["Plugins"])
 
@@ -308,6 +319,7 @@ def health_check():
         "user_store":            app.state.user_store is not None,
         "chat_store":            app.state.chat_store is not None,
         "plugin_registry":       app.state.plugin_store is not None,
+        "doc_metadata_store":    app.state.doc_metadata_store is not None,
         "active_session_stores": (
             session_doc_manager.active_count()
             if session_doc_manager

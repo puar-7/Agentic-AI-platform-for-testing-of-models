@@ -3,27 +3,33 @@ backend/api/clear_routes.py
 
 Multi-user aware clear endpoint.
 
-Changes from original:
-    - Requires JWT authentication.
-    - Accepts optional session_id to clear only a specific session's
-      ephemeral document store (if using non-persistent storage).
-    - Without session_id, clears only the shared persistent store
-      (uploads and index directories).
-    - Never clears another user's session data.
+Changes from previous version:
+    - Global clear now calls doc_metadata_store.clear() instead of
+      clear_directory_contents("backend/storage/index"). The flat
+      index_metadata.json has been replaced by MongoDB, so clearing
+      the index directory is no longer the right mechanism.
+    - The index.pkl file (FAISS+BM25 on-disk snapshot) is explicitly
+      deleted so a restarted server does not reload a stale index.
+    - All other behaviour (session-scoped clear, uploads dir clear,
+      in-memory store reset) is unchanged.
 
 Endpoints:
-    POST /clear — clear documents and index
+    POST /clear — clear documents and index (global or session-scoped)
 """
+
+import os
+import shutil
 
 from fastapi import APIRouter, Request, Depends
 from pydantic import BaseModel, Field
 from typing import Optional
-import shutil
-import os
 
 from backend.api.auth_middleware import get_current_user
 
 router = APIRouter()
+
+# Path to the on-disk FAISS+BM25 index snapshot for the global store
+_INDEX_PKL = "backend/storage/index/index.pkl"
 
 
 class ClearRequest(BaseModel):
@@ -36,11 +42,10 @@ class ClearRequest(BaseModel):
     )
 
 
-def clear_directory_contents(dir_path: str):
-    """Deletes all files and subfolders inside a directory without deleting the directory itself."""
+def _clear_directory_contents(dir_path: str) -> None:
+    """Delete all files and subfolders inside a directory without removing it."""
     if not os.path.exists(dir_path):
         return
-
     for filename in os.listdir(dir_path):
         file_path = os.path.join(dir_path, filename)
         try:
@@ -49,7 +54,7 @@ def clear_directory_contents(dir_path: str):
             elif os.path.isdir(file_path):
                 shutil.rmtree(file_path)
         except Exception as e:
-            print(f"Failed to delete {file_path}. Reason: {e}")
+            print(f"[ClearRoutes] Failed to delete {file_path}: {e}")
 
 
 @router.post("/clear")
@@ -61,16 +66,18 @@ def clear_all(
     """
     Clear documents and indexes.
 
-    If session_id is provided:
-        - Clears only that session's ephemeral document store.
-        - Does NOT touch the shared persistent store or disk.
+    Session-scoped clear (session_id provided):
+        - Destroys the session's in-memory ephemeral DocumentStore.
+        - Does NOT touch the shared persistent store or any disk files.
 
-    If session_id is NOT provided:
-        - Clears the shared persistent store (uploads/ and index/).
-        - Resets the global in-memory DocumentStore.
+    Global clear (no session_id):
+        - Deletes all files in backend/storage/uploads/.
+        - Deletes index.pkl (the on-disk FAISS+BM25 snapshot).
+        - Clears MongoDB document metadata via DocumentMetadataStore.
+        - Resets the global in-memory DocumentStore to an empty state.
     """
     if data.session_id:
-        # Clear session-scoped ephemeral store only
+        # ── Session-scoped clear ────────────────────────────────────
         session_doc_manager = getattr(
             request.app.state, "session_doc_manager", None
         )
@@ -79,23 +86,43 @@ def clear_all(
             if destroyed:
                 return {
                     "message": f"Session {data.session_id} document store cleared.",
-                    "scope": "session",
+                    "scope":   "session",
                 }
-            else:
-                return {
-                    "message": f"No ephemeral store found for session {data.session_id}.",
-                    "scope": "session",
-                }
+            return {
+                "message": f"No ephemeral store found for session {data.session_id}.",
+                "scope":   "session",
+            }
         return {
             "message": "Session document manager not available.",
-            "scope": "session",
+            "scope":   "session",
         }
 
-    # Clear the shared persistent store
-    clear_directory_contents("backend/storage/uploads")
-    clear_directory_contents("backend/storage/index")
+    # ── Global persistent store clear ──────────────────────────────
 
+    # 1. Remove all uploaded files from disk
+    _clear_directory_contents("backend/storage/uploads")
+
+    # 2. Delete the on-disk FAISS+BM25 index snapshot so a restarted
+    #    server does not reload stale data
+    if os.path.exists(_INDEX_PKL):
+        try:
+            os.remove(_INDEX_PKL)
+        except Exception as e:
+            print(f"[ClearRoutes] Could not delete index.pkl: {e}")
+
+    # 3. Clear MongoDB document metadata (replaces the old JSON file deletion)
+    doc_metadata_store = getattr(request.app.state, "doc_metadata_store", None)
+    if doc_metadata_store:
+        try:
+            doc_metadata_store.clear()
+        except Exception as e:
+            print(f"[ClearRoutes] Could not clear DocumentMetadataStore: {e}")
+
+    # 4. Reset the shared in-memory DocumentStore
     if hasattr(request.app.state, "document_store"):
         request.app.state.document_store.reset()
 
-    return {"message": "All shared documents and index cleared.", "scope": "global"}
+    return {
+        "message": "All shared documents and index cleared.",
+        "scope":   "global",
+    }

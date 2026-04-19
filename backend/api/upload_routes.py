@@ -1,14 +1,40 @@
+"""
+backend/api/upload_routes.py
+
+Changes from previous version:
+
+1. Metadata storage migrated from flat JSON to MongoDB (DocumentMetadataStore).
+   The file backend/storage/index/index_metadata.json is no longer written.
+
+2. Persistent upload path (persistent_storage="true"):
+   - Files saved to UPLOAD_DIR on disk (unchanged behaviour).
+   - Deduplication and metadata via DocumentMetadataStore (MongoDB).
+   - FAISS+BM25 index saved to disk after successful indexing.
+
+3. Ephemeral upload path (persistent_storage="false", default):
+   - Files are NOT saved to disk. Each file is loaded via a temp file
+     that is deleted immediately after loading.
+   - Deduplication by filename against the session's existing file list
+     (session_doc_manager.get_filenames).
+   - After indexing, filenames are registered via
+     session_doc_manager.add_filenames so GET /documents?session_id=...
+     can return them to the frontend.
+   - Nothing is persisted to disk (no UPLOAD_DIR write, no index.pkl write).
+
+4. GET /documents now accepts an optional session_id query parameter:
+   - Without session_id: returns globally indexed filenames (persistent store).
+   - With    session_id: returns session-scoped filenames (ephemeral store).
+"""
+
 import os
 import shutil
 import zipfile
 import tempfile
-import json
 from typing import List, Optional
 
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Request, Depends
+from fastapi import APIRouter, UploadFile, File, Form, Request, Depends
 
 from backend.api.auth_middleware import get_current_user
-
 from backend.services.document_store import DocumentStore
 from backend.services.file_dispatcher import (
     load_file,
@@ -20,44 +46,58 @@ from backend.services.utils import compute_file_hash
 
 router = APIRouter()
 
-METADATA_PATH = "backend/storage/index/index_metadata.json"
-UPLOAD_DIR    = "backend/storage/uploads"
-INDEX_PATH    = "backend/storage/index/index.pkl"
+UPLOAD_DIR = "backend/storage/uploads"
+INDEX_PATH = "backend/storage/index/index.pkl"
 
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs("backend/storage/index", exist_ok=True)
 
 
 # ------------------------------------------------------------------
-# Metadata helpers — unchanged from original
+# App-state helpers
 # ------------------------------------------------------------------
 
-def load_metadata():
-    if not os.path.exists(METADATA_PATH):
-        return {"indexed_files": []}
-    with open(METADATA_PATH, "r") as f:
-        return json.load(f)
+def _get_doc_metadata_store(request: Request):
+    """DocumentMetadataStore from app.state, or None if unavailable."""
+    return getattr(request.app.state, "doc_metadata_store", None)
 
 
-def save_metadata(metadata: dict):
-    with open(METADATA_PATH, "w") as f:
-        json.dump(metadata, f, indent=2)
+def _get_session_doc_manager(request: Request):
+    """SessionDocumentStoreManager from app.state, or None if unavailable."""
+    return getattr(request.app.state, "session_doc_manager", None)
 
 
 # ------------------------------------------------------------------
-# GET /documents — unchanged from original
+# GET /documents
 # ------------------------------------------------------------------
 
 @router.get("/documents")
-def get_documents(user: dict = Depends(get_current_user)):
+def get_documents(
+    request: Request,
+    session_id: Optional[str] = None,
+    user: dict = Depends(get_current_user),
+):
     """
-    Returns a list of all currently indexed filenames.
-    Used by the frontend to prevent duplicate uploads and show
-    the sidebar list.
+    Returns the list of indexed filenames.
+
+    Without session_id (or session_id=None):
+        Returns filenames from the global persistent store.
+        Source: DocumentMetadataStore (MongoDB).
+
+    With session_id:
+        Returns filenames uploaded during that ephemeral session.
+        Source: SessionDocumentStoreManager (in-memory).
     """
-    metadata = load_metadata()
-    filenames = [item["filename"] for item in metadata.get("indexed_files", [])]
-    return {"documents": filenames}
+    if session_id:
+        manager = _get_session_doc_manager(request)
+        if manager:
+            return {"documents": manager.get_filenames(session_id)}
+        return {"documents": []}
+
+    meta_store = _get_doc_metadata_store(request)
+    if meta_store:
+        return {"documents": meta_store.get_all_filenames()}
+    return {"documents": []}
 
 
 # ------------------------------------------------------------------
@@ -73,22 +113,9 @@ def upload_docs(
     user: dict = Depends(get_current_user),
 ):
     """
-    Handles both direct file uploads and ZIP folder uploads.
+    Handles direct file uploads and ZIP folder uploads.
 
-    Multi-user behavior:
-        - Requires JWT authentication.
-        - session_id: associates uploads with a chat session.
-        - persistent_storage: "true" → shared vector DB (on disk).
-                              "false" (default) → session-scoped ephemeral store.
-
-    Direct upload (.pdf, .txt, .docx, .xlsx, .pptx):
-        Hash-based deduplication, load via dispatcher, index, persist.
-
-    ZIP upload (.zip):
-        Extracts to a temp directory (cleaned up automatically),
-        walks the tree, processes each file individually.
-        Partial success is supported — one bad file does not abort
-        the entire ZIP.
+    See module docstring for persistent vs ephemeral behaviour details.
 
     Response schema (both paths return this shape):
         {
@@ -101,62 +128,70 @@ def upload_docs(
             "session_id":           str | null
         }
     """
-
-    # Separate ZIPs from direct files
     zip_files    = [f for f in files if f.filename.lower().endswith(".zip")]
     direct_files = [f for f in files if not f.filename.lower().endswith(".zip")]
 
-    # We process at most one ZIP per request — if multiple ZIPs are
-    # uploaded, process the first and treat the rest as unsupported.
-    # This keeps the logic simple and the UX predictable.
+    # Only one ZIP processed per request — treat extras as unsupported
     extra_zips = zip_files[1:] if len(zip_files) > 1 else []
 
+    is_persistent = persistent_storage.lower().strip() == "true"
+
     results = {
-        "source": "zip" if zip_files else "direct",
-        "indexed": [],
-        "skipped_duplicates": [],
+        "source":              "zip" if zip_files else "direct",
+        "indexed":             [],
+        "skipped_duplicates":  [],
         "skipped_unsupported": [f.filename for f in extra_zips],
-        "failed": [],
-        "total_indexed": 0,
-        "session_id": session_id,
+        "failed":              [],
+        "total_indexed":       0,
+        "session_id":          session_id,
     }
 
     # ------------------------------------------------------------------
-    # Resolve document store: persistent → shared, else → session-scoped
+    # Resolve which stores to use
     # ------------------------------------------------------------------
-    is_persistent = persistent_storage.lower().strip() == "true"
-
     if is_persistent or not session_id:
-        # Use the shared global store (original behavior)
-        store = request.app.state.document_store
+        # Persistent: use the global shared DocumentStore
+        store           = request.app.state.document_store
+        meta_store      = _get_doc_metadata_store(request)
+        session_manager = None
         persist_to_disk = True
     else:
-        # Use session-scoped ephemeral store
-        session_doc_manager = getattr(
-            request.app.state, "session_doc_manager", None
-        )
-        if session_doc_manager:
-            store = session_doc_manager.get_or_create(session_id)
-            persist_to_disk = False
+        # Ephemeral: use the session-scoped in-memory DocumentStore
+        session_manager = _get_session_doc_manager(request)
+        if session_manager:
+            store = session_manager.get_or_create(session_id)
         else:
-            # Fallback to shared store if session manager unavailable
+            # Fallback: session manager unavailable — use global store
             store = request.app.state.document_store
-            persist_to_disk = True
+        meta_store      = None
+        persist_to_disk = False
 
     # ------------------------------------------------------------------
-    # Path A — Direct file uploads
+    # Process uploads
     # ------------------------------------------------------------------
     if direct_files:
-        _handle_direct_uploads(direct_files, store, results)
+        _handle_direct_uploads(
+            files           = direct_files,
+            store           = store,
+            results         = results,
+            is_persistent   = is_persistent,
+            session_id      = session_id,
+            meta_store      = meta_store,
+            session_manager = session_manager,
+        )
 
-    # ------------------------------------------------------------------
-    # Path B — ZIP upload
-    # ------------------------------------------------------------------
     if zip_files:
-        _handle_zip_upload(zip_files[0], store, results)
+        _handle_zip_upload(
+            zip_file        = zip_files[0],
+            store           = store,
+            results         = results,
+            is_persistent   = is_persistent,
+            session_id      = session_id,
+            meta_store      = meta_store,
+            session_manager = session_manager,
+        )
 
-    # Persist the FAISS + BM25 index to disk only for persistent storage.
-    # Session-scoped stores are in-memory only — no disk persistence.
+    # Persist FAISS+BM25 index to disk only for the shared persistent store
     if results["indexed"] and persist_to_disk:
         store.save(INDEX_PATH)
 
@@ -165,80 +200,95 @@ def upload_docs(
 
 
 # ------------------------------------------------------------------
-# Path A — Direct upload handler
+# Direct upload dispatcher
 # ------------------------------------------------------------------
 
 def _handle_direct_uploads(
-    files: List[UploadFile],
-    store: DocumentStore,
-    results: dict,
-):
-    """
-    Processes each directly uploaded file.
-    Maintains the original hash-based deduplication behaviour.
-    Populates results dict in place.
-    """
-    metadata = load_metadata()
-    indexed_hashes = {
-        item["hash"] for item in metadata["indexed_files"]
-        if item.get("hash")
-    }
+    files:           List[UploadFile],
+    store:           DocumentStore,
+    results:         dict,
+    is_persistent:   bool,
+    session_id:      Optional[str],
+    meta_store,
+    session_manager,
+) -> None:
+    if is_persistent:
+        _process_direct_persistent(files, store, results, meta_store)
+    else:
+        _process_direct_ephemeral(files, store, results, session_id, session_manager)
 
-    all_new_docs = []
-    new_metadata_entries = []
+
+# ------------------------------------------------------------------
+# Direct upload — persistent path
+# ------------------------------------------------------------------
+
+def _process_direct_persistent(
+    files:      List[UploadFile],
+    store:      DocumentStore,
+    results:    dict,
+    meta_store,
+) -> None:
+    """
+    Persistent path: save files to UPLOAD_DIR, deduplicate by SHA-256
+    hash via DocumentMetadataStore, index in the shared store, commit
+    metadata to MongoDB.
+    """
+    # Fetch all known hashes up front to avoid per-file DB calls
+    indexed_hashes: set = meta_store.get_indexed_hashes() if meta_store else set()
+
+    all_new_docs   = []
+    new_entries    = []   # [{filename, hash}]
 
     for file in files:
         ext = os.path.splitext(file.filename)[1].lower()
 
-        # Check extension before saving to disk — fast rejection
         if ext not in SUPPORTED_EXTENSIONS:
             results["skipped_unsupported"].append(file.filename)
             continue
 
         save_path = os.path.join(UPLOAD_DIR, file.filename)
 
-        with open(save_path, "wb") as f:
-            shutil.copyfileobj(file.file, f)
+        try:
+            with open(save_path, "wb") as f:
+                shutil.copyfileobj(file.file, f)
+        except Exception as e:
+            results["failed"].append({
+                "file":   file.filename,
+                "reason": f"Could not save file: {e}",
+            })
+            continue
 
         file_hash = compute_file_hash(save_path)
 
         if file_hash in indexed_hashes:
-            # Already indexed — clean up the file we just saved
             os.remove(save_path)
             results["skipped_duplicates"].append(file.filename)
             continue
 
-        # Attempt to load via dispatcher
         try:
             docs = load_file(save_path)
 
             if not docs:
-                # File loaded but produced no text (e.g. scanned PDF)
                 results["failed"].append({
-                    "file": file.filename,
-                    "reason": "No extractable text found in file."
+                    "file":   file.filename,
+                    "reason": "No extractable text found in file.",
                 })
                 os.remove(save_path)
                 continue
 
             all_new_docs.extend(docs)
-            new_metadata_entries.append({
-                "filename": file.filename,
-                "hash": file_hash,
-            })
+            new_entries.append({"filename": file.filename, "hash": file_hash})
             results["indexed"].append(file.filename)
+            # Update local set so subsequent files in this batch are also deduped
+            indexed_hashes.add(file_hash)
 
         except (UnsupportedFileTypeError, FileLoadError) as e:
-            results["failed"].append({
-                "file": file.filename,
-                "reason": str(e),
-            })
+            results["failed"].append({"file": file.filename, "reason": str(e)})
             if os.path.exists(save_path):
                 os.remove(save_path)
-
         except Exception as e:
             results["failed"].append({
-                "file": file.filename,
+                "file":   file.filename,
                 "reason": f"Unexpected error: {type(e).__name__}: {e}",
             })
             if os.path.exists(save_path):
@@ -247,151 +297,239 @@ def _handle_direct_uploads(
     if not all_new_docs:
         return
 
-    # Index all new documents together
     try:
         if store.vector_store is None:
             store.build_indexes(all_new_docs)
         else:
             store.add_documents(all_new_docs)
 
-        # Commit metadata for successfully indexed files
-        metadata["indexed_files"].extend(new_metadata_entries)
-        save_metadata(metadata)
+        if meta_store:
+            meta_store.add_documents_bulk(new_entries)
 
     except Exception as e:
-        # Indexing itself failed — move these back to failed
-        for entry in new_metadata_entries:
-            results["indexed"].remove(entry["filename"])
+        # Indexing failed — roll back the indexed list and report failures
+        for entry in new_entries:
+            if entry["filename"] in results["indexed"]:
+                results["indexed"].remove(entry["filename"])
             results["failed"].append({
-                "file": entry["filename"],
+                "file":   entry["filename"],
                 "reason": f"Indexing failed: {type(e).__name__}: {e}",
             })
 
 
 # ------------------------------------------------------------------
-# Path B — ZIP upload handler
+# Direct upload — ephemeral path
+# ------------------------------------------------------------------
+
+def _process_direct_ephemeral(
+    files:           List[UploadFile],
+    store:           DocumentStore,
+    results:         dict,
+    session_id:      Optional[str],
+    session_manager,
+) -> None:
+    """
+    Ephemeral path: load files through temp files (not UPLOAD_DIR),
+    deduplicate by filename against the session's existing file list,
+    index in the session-scoped store, register filenames with
+    SessionDocumentStoreManager.
+    """
+    # Existing filenames in this session (for deduplication)
+    existing_names: set = set(
+        session_manager.get_filenames(session_id)
+        if session_manager and session_id
+        else []
+    )
+
+    all_new_docs  = []
+    newly_indexed = []
+
+    for file in files:
+        ext = os.path.splitext(file.filename)[1].lower()
+
+        if ext not in SUPPORTED_EXTENSIONS:
+            results["skipped_unsupported"].append(file.filename)
+            continue
+
+        if file.filename in existing_names:
+            results["skipped_duplicates"].append(file.filename)
+            continue
+
+        tmp_path = None
+        try:
+            # Write to a named temp file so load_file (which takes a path)
+            # can open it. The temp file is deleted in the finally block.
+            with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
+                shutil.copyfileobj(file.file, tmp)
+                tmp_path = tmp.name
+
+            docs = load_file(tmp_path)
+
+            if not docs:
+                results["failed"].append({
+                    "file":   file.filename,
+                    "reason": "No extractable text found in file.",
+                })
+                continue
+
+            # Rewrite source metadata to the original filename, not the temp path
+            for doc in docs:
+                doc.metadata["source"] = file.filename
+
+            all_new_docs.extend(docs)
+            newly_indexed.append(file.filename)
+            results["indexed"].append(file.filename)
+            # Update local set so subsequent files in this batch are also deduped
+            existing_names.add(file.filename)
+
+        except (UnsupportedFileTypeError, FileLoadError) as e:
+            results["failed"].append({"file": file.filename, "reason": str(e)})
+        except Exception as e:
+            results["failed"].append({
+                "file":   file.filename,
+                "reason": f"Unexpected error: {type(e).__name__}: {e}",
+            })
+        finally:
+            # Always clean up the temp file regardless of success or failure
+            if tmp_path and os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+
+    if not all_new_docs:
+        return
+
+    try:
+        if store.vector_store is None:
+            store.build_indexes(all_new_docs)
+        else:
+            store.add_documents(all_new_docs)
+
+        # Register filenames so GET /documents?session_id=... can return them
+        if session_manager and session_id and newly_indexed:
+            session_manager.add_filenames(session_id, newly_indexed)
+
+    except Exception as e:
+        for name in newly_indexed:
+            if name in results["indexed"]:
+                results["indexed"].remove(name)
+            results["failed"].append({
+                "file":   name,
+                "reason": f"Indexing failed: {type(e).__name__}: {e}",
+            })
+
+
+# ------------------------------------------------------------------
+# ZIP upload handler
 # ------------------------------------------------------------------
 
 def _handle_zip_upload(
-    zip_file: UploadFile,
-    store: DocumentStore,
-    results: dict,
-):
+    zip_file:        UploadFile,
+    store:           DocumentStore,
+    results:         dict,
+    is_persistent:   bool,
+    session_id:      Optional[str],
+    meta_store,
+    session_manager,
+) -> None:
     """
-    Extracts a ZIP, walks the contents, and processes each supported
-    file individually. Partial success is fully supported.
+    Saves the ZIP to a temp file, extracts it to a TemporaryDirectory,
+    then delegates per-file processing to _process_extracted_directory.
 
-    Uses tempfile.TemporaryDirectory as a context manager to guarantee
-    cleanup even if an exception occurs partway through.
-
-    Populates results dict in place.
+    Using a temp file for the ZIP itself (rather than UPLOAD_DIR) keeps
+    the ephemeral and persistent code paths identical at this layer —
+    the ZIP is always transient and deleted after extraction regardless
+    of the storage mode.
     """
-
-    # Save the ZIP to disk first so zipfile can open it
-    zip_save_path = os.path.join(UPLOAD_DIR, zip_file.filename)
+    tmp_zip_path = None
 
     try:
-        with open(zip_save_path, "wb") as f:
-            shutil.copyfileobj(zip_file.file, f)
+        # Save ZIP to a temp path (always transient — deleted in finally)
+        with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tmp:
+            shutil.copyfileobj(zip_file.file, tmp)
+            tmp_zip_path = tmp.name
 
     except Exception as e:
         results["failed"].append({
-            "file": zip_file.filename,
+            "file":   zip_file.filename,
             "reason": f"Could not save uploaded ZIP: {e}",
         })
         return
 
-    # Validate it's actually a ZIP (not a renamed file)
-    if not zipfile.is_zipfile(zip_save_path):
-        results["failed"].append({
-            "file": zip_file.filename,
-            "reason": "File is not a valid ZIP archive.",
-        })
-        os.remove(zip_save_path)
-        return
-
-    # ------------------------------------------------------------------
-    # Extract to a temporary directory
-    # TemporaryDirectory cleans up automatically when the with block exits,
-    # even if an exception is raised inside it.
-    # ------------------------------------------------------------------
     try:
+        if not zipfile.is_zipfile(tmp_zip_path):
+            results["failed"].append({
+                "file":   zip_file.filename,
+                "reason": "File is not a valid ZIP archive.",
+            })
+            return
+
         with tempfile.TemporaryDirectory() as tmp_dir:
-            # --- ZIP Slip protection ---
-            # Validate every member path BEFORE extracting anything.
-            # A malicious ZIP can contain paths like "../../etc/passwd"
-            # which would escape tmp_dir if extracted naively.
             try:
-                with zipfile.ZipFile(zip_save_path, "r") as zf:
+                with zipfile.ZipFile(tmp_zip_path, "r") as zf:
                     _validate_zip_members(zf, tmp_dir)
                     zf.extractall(tmp_dir)
 
             except zipfile.BadZipFile:
                 results["failed"].append({
-                    "file": zip_file.filename,
+                    "file":   zip_file.filename,
                     "reason": "ZIP archive is corrupted or unreadable.",
                 })
                 return
 
-            except RuntimeError as e:
-                # RuntimeError is raised by zipfile for password-protected archives
+            except RuntimeError:
                 results["failed"].append({
-                    "file": zip_file.filename,
+                    "file":   zip_file.filename,
                     "reason": "ZIP is password-protected and cannot be extracted.",
                 })
                 return
 
             except ValueError as e:
-                # Raised by our own _validate_zip_members on ZIP Slip detection
                 results["failed"].append({
-                    "file": zip_file.filename,
+                    "file":   zip_file.filename,
                     "reason": str(e),
                 })
                 return
 
-            # --- Walk the extracted tree ---
-            _process_extracted_directory(tmp_dir, zip_file.filename, store, results)
-
-        # TemporaryDirectory deleted here automatically
+            _process_extracted_directory(
+                tmp_dir         = tmp_dir,
+                zip_filename    = zip_file.filename,
+                store           = store,
+                results         = results,
+                is_persistent   = is_persistent,
+                session_id      = session_id,
+                meta_store      = meta_store,
+                session_manager = session_manager,
+            )
+        # TemporaryDirectory cleaned up here automatically
 
     except Exception as e:
         results["failed"].append({
-            "file": zip_file.filename,
+            "file":   zip_file.filename,
             "reason": f"Unexpected error during ZIP processing: {type(e).__name__}: {e}",
         })
 
     finally:
-        # Always clean up the saved ZIP file itself
-        if os.path.exists(zip_save_path):
-            os.remove(zip_save_path)
+        if tmp_zip_path and os.path.exists(tmp_zip_path):
+            os.unlink(tmp_zip_path)
 
 
 # ------------------------------------------------------------------
-# ZIP Slip validation
+# ZIP Slip validation (unchanged from original)
 # ------------------------------------------------------------------
 
 def _validate_zip_members(zf: zipfile.ZipFile, extract_dir: str) -> None:
     """
     Validates that no ZIP member would extract outside extract_dir.
-
-    This prevents the ZIP Slip vulnerability where a crafted ZIP
-    contains members with paths like "../../etc/passwd" that escape
-    the intended extraction directory.
+    Prevents the ZIP Slip path-traversal vulnerability.
 
     Raises:
         ValueError: If any member path escapes extract_dir.
     """
-    # Resolve the extraction directory to an absolute path
-    # so comparison works correctly regardless of CWD
     abs_extract_dir = os.path.realpath(extract_dir)
 
     for member in zf.namelist():
-        # Resolve where this member would land after extraction
         member_path = os.path.realpath(
             os.path.join(abs_extract_dir, member)
         )
-
-        # It must start with the extraction directory path
         if not member_path.startswith(abs_extract_dir + os.sep):
             raise ValueError(
                 f"ZIP Slip detected: member '{member}' would extract "
@@ -400,76 +538,85 @@ def _validate_zip_members(zf: zipfile.ZipFile, extract_dir: str) -> None:
 
 
 # ------------------------------------------------------------------
-# Walk extracted directory and process each file
+# ZIP content processor
 # ------------------------------------------------------------------
 
 def _process_extracted_directory(
-    tmp_dir: str,
+    tmp_dir:         str,
+    zip_filename:    str,
+    store:           DocumentStore,
+    results:         dict,
+    is_persistent:   bool,
+    session_id:      Optional[str],
+    meta_store,
+    session_manager,
+) -> None:
+    """
+    Walks the extracted ZIP directory and processes each supported file.
+
+    Persistent path:
+        - Deduplication by SHA-256 hash via meta_store.get_indexed_hashes().
+        - Post-indexing metadata written via meta_store.add_documents_bulk().
+
+    Ephemeral path:
+        - Deduplication by filename via session_manager.get_filenames().
+        - Post-indexing filenames registered via session_manager.add_filenames().
+
+    Files are loaded directly from the temp extraction directory in both
+    cases — no individual file is ever saved to UPLOAD_DIR from a ZIP.
+    """
+    if is_persistent:
+        _process_zip_persistent(tmp_dir, zip_filename, store, results, meta_store)
+    else:
+        _process_zip_ephemeral(
+            tmp_dir, zip_filename, store, results, session_id, session_manager
+        )
+
+
+# ------------------------------------------------------------------
+# ZIP content processor — persistent path
+# ------------------------------------------------------------------
+
+def _process_zip_persistent(
+    tmp_dir:      str,
     zip_filename: str,
-    store: DocumentStore,
-    results: dict,
-):
-    """
-    Walks the extracted ZIP directory, attempts to load each file,
-    and indexes them collectively if any succeed.
+    store:        DocumentStore,
+    results:      dict,
+    meta_store,
+) -> None:
+    """Persistent ZIP path: deduplicate by hash, track in MongoDB."""
+    # Fetch all known hashes once for the entire directory walk
+    indexed_hashes: set = meta_store.get_indexed_hashes() if meta_store else set()
 
-    Key behaviours:
-        - Nested ZIPs (.zip inside .zip) are added to skipped_unsupported
-        - Files with unsupported extensions are added to skipped_unsupported
-        - Files that fail to load are added to failed with reason
-        - Empty files (no text) are added to failed with explanation
-        - Duplicate files (same hash as already-indexed) go to skipped_duplicates
-        - Display names use ZIP-relative paths, not temp filesystem paths
-
-    Populates results dict in place.
-    """
-    metadata = load_metadata()
-    indexed_hashes = {
-        item["hash"] for item in metadata["indexed_files"]
-        if item.get("hash")
-    }
-
-    all_new_docs = []
-    newly_indexed_names = []
-    # Tracks real hash per indexed name so metadata stores it correctly.
-    # This is what makes deduplication work on subsequent ZIP uploads —
-    # previously we stored hash: "" which was filtered out by the
-    # indexed_hashes set builder, making every re-upload bypass dedup.
+    all_new_docs      = []
+    newly_indexed     = []
     name_to_hash: dict = {}
 
     for root, dirs, files in os.walk(tmp_dir):
-        # Sort for deterministic processing order
         dirs.sort()
         files.sort()
 
         for filename in files:
-            abs_path = os.path.join(root, filename)
+            abs_path     = os.path.join(root, filename)
+            rel_path     = os.path.relpath(abs_path, tmp_dir)
+            display_name = rel_path.replace("\\", "/")
+            ext          = os.path.splitext(filename)[1].lower()
 
-            # Compute display name as path relative to tmp_dir
-            # e.g. "subfolder/paper.pdf" rather than a temp OS path
-            rel_path = os.path.relpath(abs_path, tmp_dir)
-            display_name = rel_path.replace("\\", "/")  # normalise on Windows
-
-            ext = os.path.splitext(filename)[1].lower()
-
-            # Nested ZIPs — skip, don't recurse
             if ext == ".zip":
                 results["skipped_unsupported"].append(
                     f"{display_name} (nested ZIP — not extracted)"
                 )
                 continue
 
-            # Unsupported extension
             if ext not in SUPPORTED_EXTENSIONS:
                 results["skipped_unsupported"].append(display_name)
                 continue
 
-            # Deduplication by hash
             try:
                 file_hash = compute_file_hash(abs_path)
             except Exception as e:
                 results["failed"].append({
-                    "file": display_name,
+                    "file":   display_name,
                     "reason": f"Could not hash file: {e}",
                 })
                 continue
@@ -478,79 +625,164 @@ def _process_extracted_directory(
                 results["skipped_duplicates"].append(display_name)
                 continue
 
-            # Attempt to load via dispatcher
             try:
                 docs = load_file(abs_path)
 
                 if not docs:
                     results["failed"].append({
-                        "file": display_name,
+                        "file":   display_name,
                         "reason": "No extractable text found in file.",
                     })
                     continue
 
-                # Rewrite the source metadata to use the ZIP-relative path
-                # instead of the temp directory path, which will not exist
-                # after this request completes.
+                # Rewrite source to ZIP-relative path (temp path will not exist later)
                 for doc in docs:
                     doc.metadata["source"] = display_name
 
                 all_new_docs.extend(docs)
-                newly_indexed_names.append(display_name)
-                # Store real hash — used in metadata save below AND
-                # prevents re-indexing of duplicates within the same ZIP
+                newly_indexed.append(display_name)
+                # Track hash locally to dedup within this ZIP
                 indexed_hashes.add(file_hash)
                 name_to_hash[display_name] = file_hash
 
             except UnsupportedFileTypeError:
                 results["skipped_unsupported"].append(display_name)
-
             except FileLoadError as e:
-                results["failed"].append({
-                    "file": display_name,
-                    "reason": e.reason,
-                })
-
+                results["failed"].append({"file": display_name, "reason": e.reason})
             except Exception as e:
                 results["failed"].append({
-                    "file": display_name,
+                    "file":   display_name,
                     "reason": f"Unexpected error: {type(e).__name__}: {e}",
                 })
 
     if not all_new_docs:
-        # Nothing was indexable in this ZIP
         if not results["failed"] and not results["skipped_unsupported"]:
             results["failed"].append({
-                "file": zip_filename,
+                "file":   zip_filename,
                 "reason": "ZIP contained no files with indexable content.",
             })
         return
 
-    # Index all documents from the ZIP together
     try:
         if store.vector_store is None:
             store.build_indexes(all_new_docs)
         else:
             store.add_documents(all_new_docs)
 
-        results["indexed"].extend(newly_indexed_names)
+        results["indexed"].extend(newly_indexed)
 
-        # Store real file hashes in metadata.
-        # Previously this stored hash: "" which caused every subsequent
-        # upload of the same ZIP to bypass deduplication entirely
-        # (empty strings are falsy and were filtered from indexed_hashes).
-        for name in newly_indexed_names:
-            metadata["indexed_files"].append({
-                "filename": name,
-                "hash": name_to_hash.get(name, ""),
-            })
-
-        save_metadata(metadata)
+        if meta_store:
+            entries = [
+                {"filename": name, "hash": name_to_hash.get(name, "")}
+                for name in newly_indexed
+            ]
+            meta_store.add_documents_bulk(entries)
 
     except Exception as e:
-        # Indexing failed — none of the ZIP files get added
-        for name in newly_indexed_names:
+        for name in newly_indexed:
             results["failed"].append({
-                "file": name,
+                "file":   name,
+                "reason": f"Indexing failed: {type(e).__name__}: {e}",
+            })
+
+
+# ------------------------------------------------------------------
+# ZIP content processor — ephemeral path
+# ------------------------------------------------------------------
+
+def _process_zip_ephemeral(
+    tmp_dir:         str,
+    zip_filename:    str,
+    store:           DocumentStore,
+    results:         dict,
+    session_id:      Optional[str],
+    session_manager,
+) -> None:
+    """Ephemeral ZIP path: deduplicate by filename, track in session manager."""
+    # Existing filenames in this session
+    existing_names: set = set(
+        session_manager.get_filenames(session_id)
+        if session_manager and session_id
+        else []
+    )
+
+    all_new_docs  = []
+    newly_indexed = []
+
+    for root, dirs, files in os.walk(tmp_dir):
+        dirs.sort()
+        files.sort()
+
+        for filename in files:
+            abs_path     = os.path.join(root, filename)
+            rel_path     = os.path.relpath(abs_path, tmp_dir)
+            display_name = rel_path.replace("\\", "/")
+            ext          = os.path.splitext(filename)[1].lower()
+
+            if ext == ".zip":
+                results["skipped_unsupported"].append(
+                    f"{display_name} (nested ZIP — not extracted)"
+                )
+                continue
+
+            if ext not in SUPPORTED_EXTENSIONS:
+                results["skipped_unsupported"].append(display_name)
+                continue
+
+            if display_name in existing_names:
+                results["skipped_duplicates"].append(display_name)
+                continue
+
+            try:
+                docs = load_file(abs_path)
+
+                if not docs:
+                    results["failed"].append({
+                        "file":   display_name,
+                        "reason": "No extractable text found in file.",
+                    })
+                    continue
+
+                for doc in docs:
+                    doc.metadata["source"] = display_name
+
+                all_new_docs.extend(docs)
+                newly_indexed.append(display_name)
+                # Track locally to dedup within this ZIP
+                existing_names.add(display_name)
+
+            except UnsupportedFileTypeError:
+                results["skipped_unsupported"].append(display_name)
+            except FileLoadError as e:
+                results["failed"].append({"file": display_name, "reason": e.reason})
+            except Exception as e:
+                results["failed"].append({
+                    "file":   display_name,
+                    "reason": f"Unexpected error: {type(e).__name__}: {e}",
+                })
+
+    if not all_new_docs:
+        if not results["failed"] and not results["skipped_unsupported"]:
+            results["failed"].append({
+                "file":   zip_filename,
+                "reason": "ZIP contained no files with indexable content.",
+            })
+        return
+
+    try:
+        if store.vector_store is None:
+            store.build_indexes(all_new_docs)
+        else:
+            store.add_documents(all_new_docs)
+
+        results["indexed"].extend(newly_indexed)
+
+        if session_manager and session_id and newly_indexed:
+            session_manager.add_filenames(session_id, newly_indexed)
+
+    except Exception as e:
+        for name in newly_indexed:
+            results["failed"].append({
+                "file":   name,
                 "reason": f"Indexing failed: {type(e).__name__}: {e}",
             })

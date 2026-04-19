@@ -3,14 +3,19 @@ backend/api/chat_routes.py
 
 Chat endpoint with multi-user support.
 
-Changes from original:
-    - Requires authentication (JWT via get_current_user dependency).
-    - Accepts session_id to associate messages with a chat session.
-    - Accepts model override for per-request LLM selection.
-    - Persists both user and assistant messages to MongoDB via ChatStore.
-    - Resolves the correct DocumentStore (session-scoped or shared)
-      based on the session's persistent_storage flag.
-    - Creates a session automatically if session_id is not provided.
+Changes from previous version:
+    - The app.state.document_store mutation block has been removed entirely.
+      This eliminates the async race condition where awaiting unified_graph.run()
+      yielded control to the event loop while global state was temporarily
+      corrupted with a different user's session store.
+
+    - session_id, user_id, and is_persistent are now passed directly into
+      GraphState before invoking the graph. LocalRetrieverNode reads these
+      fields from the immutable state object and resolves the correct
+      DocumentStore internally — no route-layer hacks needed.
+
+    - The session_doc_manager retrieval from app.state is no longer needed
+      here and has been removed.
 
 Endpoint:
     POST /chat/ — send a message and receive an AI response
@@ -59,21 +64,21 @@ async def chat(
     http_request: Request,
     user: dict = Depends(get_current_user),
 ):
-    user_id = user["user_id"]
+    user_id       = user["user_id"]
     unified_graph = http_request.app.state.unified_graph
 
     # ------------------------------------------------------------------
     # Resolve or create chat session
     # ------------------------------------------------------------------
     chat_store = getattr(http_request.app.state, "chat_store", None)
-    session = None
+    session    = None
     session_id = request.session_id
 
     if chat_store is not None:
         if session_id:
             session = chat_store.get_session(session_id, user_id)
             if session is None:
-                # Session not found or not owned by user — create new
+                # Session not found or not owned by this user — create a new one
                 session = chat_store.create_session(
                     user_id=user_id,
                     model=request.model,
@@ -81,7 +86,7 @@ async def chat(
                 )
                 session_id = session["session_id"]
         else:
-            # No session_id provided — create new session
+            # No session_id provided — create a new session automatically
             session = chat_store.create_session(
                 user_id=user_id,
                 model=request.model,
@@ -89,7 +94,7 @@ async def chat(
             )
             session_id = session["session_id"]
 
-        # Save user message
+        # Persist the user's message before running the graph
         chat_store.add_message(
             session_id=session_id,
             user_id=user_id,
@@ -98,26 +103,16 @@ async def chat(
         )
 
     # ------------------------------------------------------------------
-    # Resolve document store (session-scoped vs shared)
+    # Determine storage mode from session config
     # ------------------------------------------------------------------
-    session_doc_manager = getattr(
-        http_request.app.state, "session_doc_manager", None
-    )
-
-    # Determine if this session uses persistent (shared) storage
-    is_persistent = True  # default: use shared store
+    # is_persistent=True  → LocalRetrieverNode will use the shared global store
+    # is_persistent=False → LocalRetrieverNode will use the session-scoped store
+    is_persistent = True
     if session and not session.get("persistent_storage", False):
         is_persistent = False
 
-    # For non-persistent sessions, set the session-scoped store as active
-    # so LocalRetrieverNode uses it instead of the global one
-    original_store = http_request.app.state.document_store
-    if not is_persistent and session_doc_manager and session_id:
-        session_store = session_doc_manager.get_or_create(session_id)
-        http_request.app.state.document_store = session_store
-
     # ------------------------------------------------------------------
-    # Resolve LLM provider
+    # Resolve LLM provider override
     # ------------------------------------------------------------------
     llm_provider = request.model
     if not llm_provider and session:
@@ -125,22 +120,27 @@ async def chat(
 
     # ------------------------------------------------------------------
     # Run the graph
+    #
+    # Session context (session_id, user_id, is_persistent) is passed
+    # through GraphState. LocalRetrieverNode reads these fields and
+    # resolves the correct DocumentStore itself — no app.state mutation
+    # is needed and no race condition is possible.
     # ------------------------------------------------------------------
-    try:
-        state = GraphState(
-            mode="chat",
-            user_message=request.query,
-            chat_history=request.history,
-            llm_provider=llm_provider,
-        )
+    state = GraphState(
+        mode="chat",
+        user_message=request.query,
+        chat_history=request.history,
+        llm_provider=llm_provider,
+        session_id=session_id,
+        user_id=user_id,
+        is_persistent=is_persistent,
+    )
 
-        final_state = await unified_graph.run(state)
-    finally:
-        # Always restore the original shared store
-        if not is_persistent and session_doc_manager and session_id:
-            http_request.app.state.document_store = original_store
+    final_state = await unified_graph.run(state)
 
+    # ------------------------------------------------------------------
     # Build sources list
+    # ------------------------------------------------------------------
     sources = []
     for doc in (final_state.retrieved_docs or []):
         sources.append({
@@ -149,7 +149,7 @@ async def chat(
         })
 
     # ------------------------------------------------------------------
-    # Save assistant message to MongoDB
+    # Persist assistant message to MongoDB
     # ------------------------------------------------------------------
     if chat_store is not None and session_id:
         chat_store.add_message(

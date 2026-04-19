@@ -1,7 +1,32 @@
-from typing import Dict
+"""
+backend/nodes/chat/local_retriever_node.py
+
+Changes from original:
+    - Constructor now accepts shared_document_store and an optional
+      session_doc_manager instead of a single document_store.
+    - _resolve_store() selects the correct DocumentStore per request
+      by reading the immutable GraphState — no app.state mutation occurs.
+    - __call__ is fully safe for concurrent async requests because each
+      invocation reads its own GraphState and never touches global state.
+
+Why the original was broken:
+    The previous version mutated app.state.document_store in chat_routes.py
+    before calling the graph, and restored it in a finally block. Because
+    unified_graph.run() is awaited, the Python event loop can service other
+    requests between the mutation and the restore, causing cross-user data
+    bleed. Additionally, LocalRetrieverNode captured the store reference at
+    construction time, so the mutation never actually reached the node anyway.
+    Both problems are eliminated here.
+"""
+
+from typing import Dict, Optional, TYPE_CHECKING
 
 from backend.graph.state import GraphState
 from backend.services.document_store import DocumentStore
+
+if TYPE_CHECKING:
+    # Avoid circular import at runtime; used only for type annotations
+    from backend.services.session_document_store import SessionDocumentStoreManager
 
 
 class LocalRetrieverNode:
@@ -9,49 +34,92 @@ class LocalRetrieverNode:
     LangGraph node responsible for retrieving relevant local documents
     using hybrid retrieval (dense + sparse).
 
+    Document store resolution (per-request, zero shared-state mutation):
+
+        state.is_persistent = True  (or no session context)
+            → self.shared_document_store  (global FAISS+BM25 index)
+
+        state.is_persistent = False  AND  state.session_id is set
+            → session_doc_manager.get_or_create(state.session_id)
+              (per-session in-memory FAISS+BM25 index)
+
     Tags each returned doc with metadata["source_type"] = "document"
     so downstream nodes and the frontend can distinguish local docs
-    from web search results.
+    from other source types.
     """
 
-    def __init__(self, document_store: DocumentStore):
-        self.document_store = document_store
+    def __init__(
+        self,
+        shared_document_store: DocumentStore,
+        session_doc_manager: Optional["SessionDocumentStoreManager"] = None,
+    ):
+        self.shared_document_store = shared_document_store
+        self.session_doc_manager   = session_doc_manager
+
+    # ------------------------------------------------------------------
+    # Store resolution
+    # ------------------------------------------------------------------
+
+    def _resolve_store(self, state: GraphState) -> DocumentStore:
+        """
+        Return the correct DocumentStore for this request.
+
+        Rules (evaluated in order):
+            1. is_persistent=False + session_id provided + manager available
+               → session-scoped ephemeral store
+            2. Everything else → shared global store
+
+        This method is a pure function of its inputs and never mutates
+        any shared state.
+        """
+        if (
+            not state.is_persistent
+            and state.session_id
+            and self.session_doc_manager is not None
+        ):
+            # get_or_create uses a threading.Lock — safe for concurrent calls
+            return self.session_doc_manager.get_or_create(state.session_id)
+
+        return self.shared_document_store
+
+    # ------------------------------------------------------------------
+    # Node entry point
+    # ------------------------------------------------------------------
 
     def __call__(self, state: GraphState) -> Dict:
         """
         Executes local document retrieval.
 
-        Reads:
-            - state.user_message
-
-        Writes:
-            - state.retrieved_docs  (each doc tagged with source_type)
+        Reads:  state.user_message, state.session_id, state.is_persistent
+        Writes: state.retrieved_docs (each doc tagged source_type="document")
         """
-
         if not state.user_message:
             raise ValueError("No user_message found in GraphState.")
 
-        query = state.user_message
+        store = self._resolve_store(state)
 
-        print("[LocalRetrieverNode] Retrieving documents for query:")
-        print(f"  → {query}")
+        # Diagnostic label for logs — never expose session_id in production logs
+        store_label = (
+            f"session:{state.session_id}"
+            if not state.is_persistent and state.session_id
+            else "shared"
+        )
+        print(
+            f"[LocalRetrieverNode] store={store_label} "
+            f"query={state.user_message[:80]!r}"
+        )
 
-        if (
-            self.document_store.vector_store is None
-            or self.document_store.bm25 is None
-        ):
+        if store.vector_store is None or store.bm25 is None:
             print("[LocalRetrieverNode] No indexes found. Skipping retrieval.")
             return {"retrieved_docs": []}
 
-        retrieved_docs = self.document_store.hybrid_retrieve(query)
+        retrieved_docs = store.hybrid_retrieve(state.user_message)
 
-        # ----------------------------------------------------------
-        # Tag each doc so frontend and ChatLLMNode know the source
-        # LangChain Document objects allow metadata mutation directly
-        # ----------------------------------------------------------
         for doc in retrieved_docs:
             doc.metadata["source_type"] = "document"
 
-        print(f"[LocalRetrieverNode] Retrieved {len(retrieved_docs)} document chunks.")
-
+        print(
+            f"[LocalRetrieverNode] Retrieved {len(retrieved_docs)} chunks "
+            f"from {store_label}."
+        )
         return {"retrieved_docs": retrieved_docs}
