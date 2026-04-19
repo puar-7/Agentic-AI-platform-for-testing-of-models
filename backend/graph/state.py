@@ -33,6 +33,15 @@ class GraphState(BaseModel):
         description="Conversation history"
     )
 
+    llm_provider: Optional[str] = Field(
+        default=None,
+        description=(
+            "LLM provider override for this request. "
+            "When set, ChatLLMNode uses this provider instead of the "
+            "default server-wide LLM. Enables per-user model selection."
+        )
+    )
+
     uploaded_docs: List[Any] = Field(
         default_factory=list,
         description="Uploaded local documents"

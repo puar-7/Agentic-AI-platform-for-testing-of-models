@@ -169,39 +169,68 @@ def _create_llm(provider: str, temperature: float, max_new_tokens: int):
 
 
 # ------------------------------------------------------------------
+# LLM instance cache
+#
+# LangChain LLM clients (ChatOllama, ChatHuggingFace, ChatOpenAI) are
+# stateless for inference — they hold connection config but no
+# per-request state. Caching them avoids re-creating expensive client
+# objects when multiple users select the same model.
+# ------------------------------------------------------------------
+_llm_cache: dict = {}
+
+
+# ------------------------------------------------------------------
 # Public API
 # ------------------------------------------------------------------
 
-def get_llm(temperature: float = 0.2, max_new_tokens: int = 512):
+def get_llm(
+    provider: str = None,
+    temperature: float = 0.2,
+    max_new_tokens: int = 512,
+):
     """
-    Returns the configured LLM client.
+    Returns an LLM client, creating it on first call and caching for reuse.
 
-    Reads LLM_PROVIDER from environment (case-insensitive).
-    Valid values:
-        llama   → Llama 3 8B via HuggingFace Serverless (needs internet + HF token)
-        ollama  → Local Ollama instance (offline capable, model set by OLLAMA_MODEL)
+    Args:
+        provider:       LLM provider name ("llama", "sarvam", "ollama").
+                        If None, reads from LLM_PROVIDER env var.
+                        This parameter enables per-request model selection
+                        for multi-user chat.
+        temperature:    Sampling temperature.
+        max_new_tokens: Maximum new tokens to generate.
 
-    Default: "llama" (preserves local dev behaviour).
-    Docker deployments override this to "ollama" via .env file.
+    Returns:
+        A LangChain chat model instance.
 
-    Fallback: if the configured provider fails and it is not the default
-    "llama", logs a warning and falls back to llama. If llama itself
-    fails, the exception propagates — there is no further fallback.
+    Backward compatibility:
+        Calling get_llm() with no arguments behaves identically to the
+        original implementation. The provider parameter is additive.
     """
-    provider = os.getenv("LLM_PROVIDER", "llama").lower().strip()
+    if provider is None:
+        provider = os.getenv("LLM_PROVIDER", "llama").lower().strip()
+    else:
+        provider = provider.lower().strip()
 
     if provider not in _VALID_PROVIDERS:
         raise ValueError(
-            f"[LLM Factory] Unknown LLM_PROVIDER='{provider}'. "
+            f"[LLM Factory] Unknown provider='{provider}'. "
             f"Valid options: {sorted(_VALID_PROVIDERS)}"
         )
 
+    # Check cache first
+    cache_key = f"{provider}:{temperature}:{max_new_tokens}"
+    if cache_key in _llm_cache:
+        return _llm_cache[cache_key]
+
+    # Create and cache
     try:
         print(
             f"[LLM Factory] Loading "
             f"{_MODEL_REGISTRY[provider]['display']}..."
         )
-        return _create_llm(provider, temperature, max_new_tokens)
+        llm = _create_llm(provider, temperature, max_new_tokens)
+        _llm_cache[cache_key] = llm
+        return llm
 
     except Exception as e:
         if provider == "llama":
@@ -211,4 +240,6 @@ def get_llm(temperature: float = 0.2, max_new_tokens: int = 512):
             f"falling back to Llama 3.\n"
             f"  Reason: {type(e).__name__}: {e}\n"
         )
-        return _create_llm("llama", temperature, max_new_tokens)
+        llm = _create_llm("llama", temperature, max_new_tokens)
+        _llm_cache[cache_key] = llm
+        return llm

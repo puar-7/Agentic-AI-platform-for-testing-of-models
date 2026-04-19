@@ -77,6 +77,18 @@ Do NOT proactively introduce document information unless explicitly asked."""
 
     def __call__(self, state: GraphState) -> Dict:
 
+        # Resolve LLM: use per-request provider if specified, else default
+        llm = self.llm
+        if state.llm_provider:
+            try:
+                from backend.llm.hf_client import get_llm
+                llm = get_llm(provider=state.llm_provider)
+            except Exception as e:
+                print(
+                    f"[ChatLLMNode] Could not load provider "
+                    f"'{state.llm_provider}': {e}. Using default."
+                )
+
         # Build document context (empty string if no docs retrieved)
         doc_context = ""
         if state.retrieved_docs:
@@ -113,7 +125,7 @@ Do NOT proactively introduce document information unless explicitly asked."""
 
         messages.append(HumanMessage(content=user_message_text))
 
-        response = self.llm.invoke(messages)
+        response = llm.invoke(messages)
         # Strip <think>...</think> reasoning block exposed by reasoning models (e.g. sarvam-m)
         
         content = re.sub(r"<think>.*?</think>", "", response.content, flags=re.DOTALL).strip()

@@ -11,8 +11,10 @@ Security: report_id is sanitised to prevent path traversal.
 
 import os
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Depends
 from fastapi.responses import FileResponse
+
+from backend.api.auth_middleware import get_current_user
 
 from backend.services.report_builder import REPORTS_DIR
 
@@ -20,7 +22,10 @@ router = APIRouter()
 
 
 @router.get("/report/{report_id}")
-def download_report(report_id: str) -> FileResponse:
+def download_report(
+    report_id: str,
+    user: dict = Depends(get_current_user),
+) -> FileResponse:
     """
     Download a previously generated .docx evaluation report.
 

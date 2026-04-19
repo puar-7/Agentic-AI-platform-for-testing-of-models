@@ -3,9 +3,11 @@ import shutil
 import zipfile
 import tempfile
 import json
-from typing import List
+from typing import List, Optional
 
-from fastapi import APIRouter, HTTPException, UploadFile, File, Request
+from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Request, Depends
+
+from backend.api.auth_middleware import get_current_user
 
 from backend.services.document_store import DocumentStore
 from backend.services.file_dispatcher import (
@@ -47,7 +49,7 @@ def save_metadata(metadata: dict):
 # ------------------------------------------------------------------
 
 @router.get("/documents")
-def get_documents():
+def get_documents(user: dict = Depends(get_current_user)):
     """
     Returns a list of all currently indexed filenames.
     Used by the frontend to prevent duplicate uploads and show
@@ -63,13 +65,24 @@ def get_documents():
 # ------------------------------------------------------------------
 
 @router.post("/upload-docs")
-def upload_docs(request: Request, files: List[UploadFile] = File(...)):
+def upload_docs(
+    request: Request,
+    files: List[UploadFile] = File(...),
+    session_id: Optional[str] = Form(default=None),
+    persistent_storage: Optional[str] = Form(default="false"),
+    user: dict = Depends(get_current_user),
+):
     """
     Handles both direct file uploads and ZIP folder uploads.
 
+    Multi-user behavior:
+        - Requires JWT authentication.
+        - session_id: associates uploads with a chat session.
+        - persistent_storage: "true" → shared vector DB (on disk).
+                              "false" (default) → session-scoped ephemeral store.
+
     Direct upload (.pdf, .txt, .docx, .xlsx, .pptx):
-        Behaves identically to original — hash-based deduplication,
-        load via dispatcher, index, persist.
+        Hash-based deduplication, load via dispatcher, index, persist.
 
     ZIP upload (.zip):
         Extracts to a temp directory (cleaned up automatically),
@@ -84,7 +97,8 @@ def upload_docs(request: Request, files: List[UploadFile] = File(...)):
             "skipped_duplicates":   [filenames already in index],
             "skipped_unsupported":  [filenames with unsupported extension],
             "failed":               [{"file": name, "reason": str}],
-            "total_indexed":        int
+            "total_indexed":        int,
+            "session_id":           str | null
         }
     """
 
@@ -104,9 +118,30 @@ def upload_docs(request: Request, files: List[UploadFile] = File(...)):
         "skipped_unsupported": [f.filename for f in extra_zips],
         "failed": [],
         "total_indexed": 0,
+        "session_id": session_id,
     }
 
-    store = request.app.state.document_store
+    # ------------------------------------------------------------------
+    # Resolve document store: persistent → shared, else → session-scoped
+    # ------------------------------------------------------------------
+    is_persistent = persistent_storage.lower().strip() == "true"
+
+    if is_persistent or not session_id:
+        # Use the shared global store (original behavior)
+        store = request.app.state.document_store
+        persist_to_disk = True
+    else:
+        # Use session-scoped ephemeral store
+        session_doc_manager = getattr(
+            request.app.state, "session_doc_manager", None
+        )
+        if session_doc_manager:
+            store = session_doc_manager.get_or_create(session_id)
+            persist_to_disk = False
+        else:
+            # Fallback to shared store if session manager unavailable
+            store = request.app.state.document_store
+            persist_to_disk = True
 
     # ------------------------------------------------------------------
     # Path A — Direct file uploads
@@ -120,11 +155,9 @@ def upload_docs(request: Request, files: List[UploadFile] = File(...)):
     if zip_files:
         _handle_zip_upload(zip_files[0], store, results)
 
-    # Persist the FAISS + BM25 index to disk if anything was indexed.
-    # Metadata is already persisted inside each handler with real hashes —
-    # _handle_direct_uploads and _process_extracted_directory both call
-    # save_metadata() internally. We only need store.save() here.
-    if results["indexed"]:
+    # Persist the FAISS + BM25 index to disk only for persistent storage.
+    # Session-scoped stores are in-memory only — no disk persistence.
+    if results["indexed"] and persist_to_disk:
         store.save(INDEX_PATH)
 
     results["total_indexed"] = len(results["indexed"])

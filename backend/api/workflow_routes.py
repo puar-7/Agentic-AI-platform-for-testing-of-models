@@ -1,14 +1,16 @@
 import os
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Depends
 from pydantic import BaseModel
 
 from backend.graph.state import GraphState
 from backend.schemas.execution_result import ExecutionResult
 from backend.persistence.snapshot_builder import build_execution_snapshot
 from backend.persistence.snapshot_validator import validate_snapshot
+from backend.api.auth_middleware import get_current_user
 
 router = APIRouter()
 
@@ -32,7 +34,11 @@ def make_json_safe(obj: Any) -> Any:
 
 
 @router.post("/")
-async def run_workflow(request: WorkflowRequest, http_request: Request):
+async def run_workflow(
+    request: WorkflowRequest,
+    http_request: Request,
+    user: dict = Depends(get_current_user),
+):
     """
     Async workflow endpoint.
 
@@ -67,12 +73,15 @@ async def run_workflow(request: WorkflowRequest, http_request: Request):
     try:
         if result.get("error") is None:
             serializable_result = make_json_safe(result)
+            run_id = str(uuid.uuid4())
             snapshot = build_execution_snapshot(
                 raw_input_text=request.config_text,
                 parsed_input=result.get("parsed_input"),
                 final_state=serializable_result,
                 execution_timestamp=datetime.now(timezone.utc).isoformat(),
+                user_id=user["user_id"],
             )
+            snapshot["run_id"] = run_id
             validate_snapshot(snapshot)
 
             mongodb = http_request.app.state.mongodb
