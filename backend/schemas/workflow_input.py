@@ -5,6 +5,12 @@ from typing import Literal, Optional
 class WorkflowInput(BaseModel):
     """
     Structured workflow configuration provided by the user in workflow mode.
+
+    execution_mode is typed as str (not Literal) so that dynamically
+    registered plugin names — which are not known at import time — pass
+    Pydantic validation without error. The whitelist check (white / black /
+    both / registered plugin name) is performed by WorkflowInputParserNode
+    using the live MongoDB plugin registry.
     """
 
     dataset_name: Literal["CELEBA", "VGGFACE2", "DIGIFACE"] = Field(
@@ -27,9 +33,13 @@ class WorkflowInput(BaseModel):
         description="Spurious attribute for bias analysis (reserved for future use)"
     )
 
-    execution_mode: Literal["white", "black", "both"] = Field(
+    execution_mode: str = Field(
         ...,
-        description="Execution mode for analysis"
+        description=(
+            "Execution mode: 'white', 'black', 'both', or the name slug "
+            "of any registered plugin (e.g. 'gradcam_analysis', 'shap_v2'). "
+            "Validated by WorkflowInputParserNode against the live plugin registry."
+        )
     )
 
     similarity: Literal["COSINE", "EUCLIDEAN"] = Field(

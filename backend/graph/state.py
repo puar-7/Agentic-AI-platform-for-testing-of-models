@@ -10,8 +10,10 @@ class GraphState(BaseModel):
     Global state object passed between LangGraph nodes.
     This is the single source of truth for the entire system.
 
-    CRAG fields (retrieval_grade, web_search_results, context_source)
-    removed — web search is not available in the offline deployment.
+    Changes from original:
+        - plugin_result: Optional[ExecutionResult] — result from plugin execution
+        - plugin_name: Optional[str] — slug of the plugin being dispatched to,
+          written by WorkflowInputParserNode and read by PluginDispatcherNode
     """
 
     # --- Mode control ---
@@ -65,6 +67,23 @@ class GraphState(BaseModel):
     black_box_result: Optional[ExecutionResult] = Field(
         default=None,
         description="Result from black-box analysis"
+    )
+
+    plugin_result: Optional[ExecutionResult] = Field(
+        default=None,
+        description=(
+            "Result from a dynamically registered plugin. "
+            "Set by PluginDispatcherNode when route='plugin_path'."
+        )
+    )
+
+    plugin_name: Optional[str] = Field(
+        default=None,
+        description=(
+            "Slug name of the plugin being executed. "
+            "Written by WorkflowInputParserNode when execution_mode is a plugin. "
+            "Read by RouterNode and PluginDispatcherNode."
+        )
     )
 
     # --- Post-processing ---

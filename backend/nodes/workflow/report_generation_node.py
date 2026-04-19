@@ -1,22 +1,23 @@
 """
 backend/nodes/workflow/report_generation_node.py
 
-Generates the workflow execution report.  Two independent outputs:
+Generates the workflow execution report. Two independent outputs:
 
 1. human_readable  — LLM-generated analytical text stored in state.report.
-                     The Streamlit frontend renders this via st.markdown()
-                     exactly as before.  This path is unchanged.
+                     Rendered by the Streamlit frontend via st.markdown().
 
 2. report_path     — Path to a structured .docx file built by ReportBuilder.
-                     Stored in state.report_path.  None if generation fails
-                     (the docx build is fully guarded; it can never crash a
-                     workflow run).
+                     Stored in state.report_path. None if generation fails.
 
-LLM prompt change:
-  The previous prompt asked for a generic "report with sections 1-6" which
-  the model satisfied by reiterating the input numbers.  The new prompt
-  explicitly forbids reiteration and asks for four specific analytical
-  sections, giving the model a clear structure to follow.
+Changes from original:
+    - _build_context() now appends plugin_result to the LLM context when
+      present, including plugin name, status, and any metrics.
+    - _build_docx_report() extracts metrics and images from plugin_result
+      when black_box_result is absent, so the same ReportBuilder sections
+      (metrics table, images section) are populated for plugin runs.
+    - The LLM prompt is unchanged — it already asks for four analytical
+      sections and does not need to know whether the source was black-box
+      or a plugin.
 """
 
 import logging
@@ -43,7 +44,7 @@ class ReportGenerationNode:
         self.llm = get_llm()
 
     # ----------------------------------------------------------
-    # Context builder — unchanged from original; feeds the LLM
+    # Context builder
     # ----------------------------------------------------------
 
     def _build_context(self, state: GraphState) -> str:
@@ -67,20 +68,23 @@ WHITE-BOX RESULT:
 
 BLACK-BOX RESULT:
 {state.black_box_result if state.black_box_result else "Not executed"}
+
+PLUGIN RESULT:
+{state.plugin_result if state.plugin_result else "Not executed"}
         """.strip()
 
-        # Append black-box build details when available
+        # ----------------------------------------------------------
+        # Append black-box build details when available (unchanged)
+        # ----------------------------------------------------------
         if state.black_box_result and state.black_box_result.raw_output:
             raw = state.black_box_result.raw_output
 
-            # Configuration
             config_lines = ["\nBLACK-BOX BUILD CONFIGURATION:"]
             for key in ("dataset_name", "model_name", "similarity", "explainer"):
                 if key in raw:
                     config_lines.append(f"  {key}: {raw[key]}")
             context += "\n" + "\n".join(config_lines)
 
-            # Retrieval metrics
             metrics_block = raw.get("metrics", {})
             metric_values = (
                 metrics_block.get("metrics", metrics_block)
@@ -97,7 +101,6 @@ BLACK-BOX RESULT:
             else:
                 context += "\nRETRIEVAL METRICS: Not available"
 
-            # LIME images
             images = raw.get("images", [])
             if images:
                 image_lines = [f"\nEXPLAINABILITY IMAGES ({len(images)} generated):"]
@@ -108,6 +111,52 @@ BLACK-BOX RESULT:
                 context += "\n" + "\n".join(image_lines)
             else:
                 context += "\nEXPLAINABILITY IMAGES: None generated"
+
+        # ----------------------------------------------------------
+        # Append plugin result details when available (NEW)
+        # ----------------------------------------------------------
+        if state.plugin_result and state.plugin_result.raw_output:
+            raw = state.plugin_result.raw_output
+
+            plugin_name    = raw.get("plugin_name", state.plugin_name or "plugin")
+            display_name   = raw.get("display_name", plugin_name)
+            execution_type = raw.get("execution_type", "async")
+
+            config_lines = [f"\nPLUGIN BUILD CONFIGURATION ({display_name}):"]
+            for key in ("dataset_name", "model_name", "similarity", "explainer"):
+                if key in raw:
+                    config_lines.append(f"  {key}: {raw[key]}")
+            config_lines.append(f"  execution_type: {execution_type}")
+            context += "\n" + "\n".join(config_lines)
+
+            # Plugin metrics — same shape as black-box: flat or nested
+            metrics_block = raw.get("metrics", {})
+            metric_values = (
+                metrics_block.get("metrics", metrics_block)
+                if isinstance(metrics_block, dict)
+                else {}
+            )
+            if metric_values:
+                metric_lines = [f"\nPLUGIN METRICS ({display_name}):"]
+                for k, v in metric_values.items():
+                    metric_lines.append(
+                        f"  {k}: {v:.4f}" if isinstance(v, float) else f"  {k}: {v}"
+                    )
+                context += "\n" + "\n".join(metric_lines)
+            else:
+                context += f"\nPLUGIN METRICS ({display_name}): Not available"
+
+            # Plugin images
+            images = raw.get("images", [])
+            if images:
+                image_lines = [f"\nPLUGIN IMAGES ({len(images)} generated):"]
+                for img in images:
+                    image_lines.append(
+                        f"  image_id: {img.get('image_id', 'unknown')}"
+                    )
+                context += "\n" + "\n".join(image_lines)
+            else:
+                context += f"\nPLUGIN IMAGES ({display_name}): None generated"
 
         return context
 
@@ -123,11 +172,13 @@ BLACK-BOX RESULT:
         """
         Assemble and save the .docx report.
 
+        Source priority for metrics and images:
+            1. black_box_result.raw_output  (original behaviour)
+            2. plugin_result.raw_output     (new — plugin runs)
+
         Returns the file path on success, None on any failure.
-        This method must never raise — it is always called inside a
-        try/except in __call__.
+        Never raises.
         """
-        # Lazy import so that a missing python-docx never breaks chat mode
         from backend.services.report_builder import ReportBuilder
 
         wi = state.workflow_input
@@ -142,23 +193,25 @@ BLACK-BOX RESULT:
             "spurious_attribute": wi.spurious_attribute if wi else None,
         }
 
-        # --- Metric values ---
+        # ----------------------------------------------------------
+        # Extract metric_values and images from whichever result exists
+        # Priority: black_box_result > plugin_result
+        # ----------------------------------------------------------
         metric_values: Dict[str, float] = {}
-        if state.black_box_result and state.black_box_result.raw_output:
-            raw = state.black_box_result.raw_output
+        images: list = []
+
+        result_source = state.black_box_result or state.plugin_result
+        if result_source and result_source.raw_output:
+            raw = result_source.raw_output
             mb  = raw.get("metrics", {})
-            # Handle both flat {"top1_accuracy": 0.9} and
-            # nested {"metrics": {"top1_accuracy": 0.9}} shapes
             metric_values = (
                 mb.get("metrics", mb) if isinstance(mb, dict) else {}
             )
+            images = raw.get("images", [])
 
-        # --- Images ---
-        images = []
-        if state.black_box_result and state.black_box_result.raw_output:
-            images = state.black_box_result.raw_output.get("images", [])
-
-        # --- White-box result (plain dict, safe for logging) ---
+        # ----------------------------------------------------------
+        # White-box result (plain dict for logging, unchanged)
+        # ----------------------------------------------------------
         white_box_dict: Optional[Dict[str, Any]] = None
         if state.white_box_result:
             white_box_dict = {
@@ -167,16 +220,32 @@ BLACK-BOX RESULT:
                 "raw_output": state.white_box_result.raw_output,
             }
 
-        report_id = str(uuid.uuid4())
+        # ----------------------------------------------------------
+        # Plugin result — passed to ReportBuilder for a note in the
+        # analysis section so the report identifies the plugin used
+        # ----------------------------------------------------------
+        plugin_result_dict: Optional[Dict[str, Any]] = None
+        if state.plugin_result:
+            raw = state.plugin_result.raw_output or {}
+            plugin_result_dict = {
+                "status":       state.plugin_result.status,
+                "summary":      state.plugin_result.summary,
+                "plugin_name":  raw.get("plugin_name", state.plugin_name or "plugin"),
+                "display_name": raw.get("display_name", "Plugin"),
+                "raw_output":   raw,
+            }
 
-        builder = ReportBuilder()
+        report_id = str(uuid.uuid4())
+        builder   = ReportBuilder()
+
         path = builder.build(
-            config           = config,
-            metric_values    = metric_values,
-            images           = images,
-            analysis_text    = analysis_text,
-            report_id        = report_id,
-            white_box_result = white_box_dict,
+            config            = config,
+            metric_values     = metric_values,
+            images            = images,
+            analysis_text     = analysis_text,
+            report_id         = report_id,
+            white_box_result  = white_box_dict,
+            plugin_result     = plugin_result_dict,   # NEW param
         )
         return path
 
@@ -188,9 +257,6 @@ BLACK-BOX RESULT:
 
         context = self._build_context(state)
 
-        # --------------------------------------------------
-        # System prompt — unchanged role description
-        # --------------------------------------------------
         system_prompt = (
             "You are a technical reporting assistant for an AI explainability "
             "workflow system.\n"
@@ -200,13 +266,6 @@ BLACK-BOX RESULT:
             "If outputs are placeholders or incomplete, explicitly state this."
         )
 
-        # --------------------------------------------------
-        # Human prompt — analytical, structured, non-reiterative
-        #
-        # Key change from the original: the model is explicitly told NOT
-        # to repeat numbers (they are tabulated elsewhere in the report)
-        # and is given four concrete analytical questions to answer.
-        # --------------------------------------------------
         human_prompt = (
             "You are an XAI research analyst. Write ONLY the Analysis section "
             "of a technical evaluation report for a face recognition retrieval system.\n\n"
@@ -254,14 +313,10 @@ BLACK-BOX RESULT:
 
         response = self.llm.invoke(messages)
 
-        # Strip <think>...</think> blocks (reasoning models such as sarvam-m)
         content = re.sub(
             r"<think>.*?</think>", "", response.content, flags=re.DOTALL
         ).strip()
 
-        # --------------------------------------------------
-        # Build .docx report — fully guarded, never fatal
-        # --------------------------------------------------
         report_path: Optional[str] = None
         try:
             report_path = self._build_docx_report(state, content)
@@ -269,8 +324,6 @@ BLACK-BOX RESULT:
                 f"[ReportGenerationNode] .docx report saved: {report_path}"
             )
         except Exception as exc:
-            # Log and continue — the workflow run must not fail here.
-            # The Streamlit UI falls back to displaying human_readable text.
             logger.error(
                 f"[ReportGenerationNode] .docx build failed (non-fatal): "
                 f"{type(exc).__name__}: {exc}"
