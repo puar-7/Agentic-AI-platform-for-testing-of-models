@@ -63,3 +63,12 @@ drdo_images.tar
 # Generated Reports
 backend/storage/reports/*
 !backend/storage/reports/.gitkeep
+
+
+backend/storage/shared_workspace/
+backend/storage/reports/
+backend/storage/index/
+
+# Ignore Word documents and temporary Word files
+*.docx
+~$*.docx

@@ -1,20 +1,20 @@
 """
 backend/api/server.py
 
-FastAPI application entry point.
+Phase 1 multi-user change:
+    Added a /jobs static file mount that serves files from
+    backend/storage/shared_workspace/jobs/.
 
-Changes from previous version:
-    - DocumentMetadataStore imported and initialised at startup.
-      Replaces the flat index_metadata.json for global document tracking.
-      Stored in app.state.doc_metadata_store.
+    The blackbox pipeline now writes LIME heatmaps and overlays into
+    per-job subdirectories (jobs/{job_id}/outputs/heatmaps/...) instead
+    of the shared global outputs directory.  The frontend fetches images
+    via /jobs/{job_id}/outputs/heatmaps/... which this mount handles.
 
-    - LocalRetrieverNode now receives both shared_document_store and
-      session_doc_manager so it can resolve the correct store per request
-      without any app.state mutation.
+    The existing /outputs mount is kept for backward compatibility with
+    any paths that may have been stored in the database from before the
+    Phase 1 refactor.  New jobs only produce /jobs/... URLs.
 
-    - All other startup steps (auth, chat store, plugin store, document
-      store, session manager, unified graph, reports, CORS, routes) are
-      preserved unchanged.
+    All other startup steps are unchanged.
 """
 
 from fastapi import FastAPI
@@ -36,11 +36,11 @@ from backend.api.model_routes            import router as model_router
 from backend.api.workflow_history_routes import router as workflow_history_router
 
 # --- DB imports ---
-from backend.db.mongo                  import MongoDB
-from backend.db.plugin_store           import PluginStore
-from backend.db.user_store             import UserStore
-from backend.db.chat_store             import ChatStore
-from backend.db.document_metadata_store import DocumentMetadataStore   # NEW
+from backend.db.mongo                   import MongoDB
+from backend.db.plugin_store            import PluginStore
+from backend.db.user_store              import UserStore
+from backend.db.chat_store              import ChatStore
+from backend.db.document_metadata_store import DocumentMetadataStore
 
 # --- Service imports ---
 from backend.services.document_store           import DocumentStore
@@ -54,9 +54,15 @@ import os
 
 INDEX_PATH = "backend/storage/index/index.pkl"
 
-SHARED_OUTPUTS_DIR = os.path.abspath(
-    "./backend/storage/shared_workspace/outputs"
-)
+# Shared workspace directories
+SHARED_WORKSPACE_DIR = os.path.abspath("./backend/storage/shared_workspace")
+
+# Legacy global outputs directory (kept for backward compat)
+SHARED_OUTPUTS_DIR   = os.path.join(SHARED_WORKSPACE_DIR, "outputs")
+
+# Per-job outputs directory (Phase 1 — each job has its own sub-directory)
+JOBS_DIR = os.path.join(SHARED_WORKSPACE_DIR, "jobs")
+
 REPORTS_DIR = os.path.abspath("backend/storage/reports")
 
 app = FastAPI(
@@ -93,13 +99,26 @@ app.add_middleware(
 
 
 # ------------------------------------------------------------------
-# Static file mount
+# Static file mounts
 # ------------------------------------------------------------------
+
+# Legacy mount — global outputs directory.
+# Kept for any /outputs/... URLs stored in the DB before Phase 1.
 os.makedirs(SHARED_OUTPUTS_DIR, exist_ok=True)
 app.mount(
     "/outputs",
     StaticFiles(directory=SHARED_OUTPUTS_DIR, html=False),
     name="outputs",
+)
+
+# Phase 1 mount — per-job outputs.
+# Each job writes to jobs/{job_id}/outputs/heatmaps/...
+# The frontend fetches images via /jobs/{job_id}/outputs/heatmaps/...
+os.makedirs(JOBS_DIR, exist_ok=True)
+app.mount(
+    "/jobs",
+    StaticFiles(directory=JOBS_DIR, html=False),
+    name="jobs",
 )
 
 
@@ -169,9 +188,9 @@ def startup_event():
     # Step 2 — MongoDB
     mongodb.connect()
     app.state.mongodb  = mongodb
-    app.state.mongo_db = mongodb.db   # raw pymongo Database for direct access
+    app.state.mongo_db = mongodb.db
 
-    # ── Step 3 — User store ────────────────────────────────────────
+    # Step 3 — User store
     app.state.user_store = None
     if mongodb.db is not None:
         try:
@@ -184,7 +203,7 @@ def startup_event():
                 "Auth features will be unavailable this session."
             )
 
-    # ── Step 4 — Chat store ────────────────────────────────────────
+    # Step 4 — Chat store
     app.state.chat_store = None
     if mongodb.db is not None:
         try:
@@ -197,7 +216,7 @@ def startup_event():
                 "Chat persistence will be unavailable this session."
             )
 
-    # ── Step 5 — Plugin store ──────────────────────────────────────
+    # Step 5 — Plugin store
     plugin_store = None
     if mongodb.db is not None:
         try:
@@ -212,9 +231,7 @@ def startup_event():
 
     app.state.plugin_store = plugin_store
 
-    # ── Step 6 — Document metadata store (NEW) ─────────────────────
-    # Replaces index_metadata.json with a MongoDB collection.
-    # Tracks which files have been indexed into the global shared store.
+    # Step 6 — Document metadata store
     app.state.doc_metadata_store = None
     if mongodb.db is not None:
         try:
@@ -227,7 +244,7 @@ def startup_event():
                 "Upload deduplication will be disabled this session."
             )
 
-    # ── Step 7 — Global document store ────────────────────────────
+    # Step 7 — Global document store
     if os.path.exists(INDEX_PATH):
         print("[DocumentStore] Loading persisted index from disk...")
         store = DocumentStore.load(INDEX_PATH)
@@ -237,38 +254,37 @@ def startup_event():
 
     app.state.document_store = store
 
-    # ── Step 8 — Session document store manager ────────────────────
+    # Step 8 — Session document store manager
     app.state.session_doc_manager = SessionDocumentStoreManager()
     print("[SessionDocStore] Ephemeral session store manager initialised.")
 
-    # ── Step 9 — Nodes and graph ───────────────────────────────────
-    #
-    # LocalRetrieverNode now receives BOTH the global shared store AND
-    # the session_doc_manager so it can resolve the correct store per
-    # request from GraphState — no app.state mutation is ever needed.
+    # Step 9 — Nodes and graph
     retriever = LocalRetrieverNode(
-        shared_document_store = store,
-        session_doc_manager   = app.state.session_doc_manager,
+        shared_document_store=store,
+        session_doc_manager=app.state.session_doc_manager,
     )
 
     llm       = get_llm()
     chat_node = ChatLLMNode(llm)
 
     app.state.unified_graph = UnifiedGraph(
-        retriever_node = retriever,
-        chat_llm_node  = chat_node,
-        plugin_store   = plugin_store,
+        retriever_node=retriever,
+        chat_llm_node=chat_node,
+        plugin_store=plugin_store,
     )
 
-    # Step 10 — Ensure reports directory exists
+    # Step 10 — Ensure output directories exist
     os.makedirs(REPORTS_DIR, exist_ok=True)
+    os.makedirs(SHARED_OUTPUTS_DIR, exist_ok=True)
+    os.makedirs(JOBS_DIR, exist_ok=True)
 
-    # ── Startup summary ─────────────────────────────────────────────
+    # Startup summary
     print("\n" + "=" * 60)
     print("  Agentic Framework Backend — Startup Complete")
     print("=" * 60)
     print(f"  Unified Graph:        initialised")
-    print(f"  Static outputs:       {SHARED_OUTPUTS_DIR}")
+    print(f"  Static /outputs:      {SHARED_OUTPUTS_DIR}  (legacy)")
+    print(f"  Static /jobs:         {JOBS_DIR}  (Phase 1 per-job)")
     print(f"  Reports directory:    {REPORTS_DIR}")
     print(f"  User store:           {'active' if app.state.user_store else 'unavailable'}")
     print(f"  Chat store:           {'active' if app.state.chat_store else 'unavailable'}")

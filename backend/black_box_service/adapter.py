@@ -1,17 +1,15 @@
 # backend/black_box_service/adapter.py
 #
-# Pure pipeline orchestration layer.
-#
-# Changes from original version:
-#   - JOBS_DIR, _jobs_dir(), _job_path(), write_job(), read_job() REMOVED.
-#     Job status is now tracked by Celery + Redis, not JSON files on disk.
-#
-#   - run_blackbox_build() signature simplified: job_id parameter removed.
-#     The function now just runs the pipeline and returns a result dict.
-#     It raises on failure — the Celery task handles marking FAILURE state.
-#
-#   - harvest_results(), load_metrics(), safe_workspace(),
-#     SafeMetadataGenerator, run_blackbox_inference() are UNCHANGED.
+# Phase 1 multi-user changes:
+#   - run_blackbox_build() accepts a job_id parameter, forwarded to
+#     harvest_results() so image URLs are scoped to the job's workspace.
+#   - harvest_results() produces /jobs/{job_id}/outputs/... URLs instead
+#     of /outputs/... so the frontend reads images from the per-job static
+#     mount rather than a shared global directory.
+#   - WORKSPACE_DIR constant removed — callers always pass workspace_dir
+#     explicitly.
+#   - safe_workspace(), SafeMetadataGenerator, load_metrics(), and
+#     run_blackbox_inference() are otherwise unchanged.
 
 import os
 import sys
@@ -19,7 +17,7 @@ import json
 from contextlib import contextmanager
 
 # ---------------------------------------------------------
-# PATH HACK (Fixes internal "core" and "explainability" imports)
+# PATH HACK — makes black_box_core importable
 # ---------------------------------------------------------
 current_dir = os.path.dirname(os.path.abspath(__file__))
 core_dir = os.path.abspath(os.path.join(current_dir, "..", "black_box_core"))
@@ -40,15 +38,16 @@ from generate_metadata import MetadataGenerator
 # 1. CONTEXT MANAGER — Safe Working Directory
 # ---------------------------------------------------------
 @contextmanager
-def safe_workspace(workspace_path):
+def safe_workspace(workspace_path: str):
     """
-    Temporarily changes CWD so all relative paths inside the
-    black_box_core code resolve correctly inside our workspace.
+    Temporarily changes CWD so all relative paths inside black_box_core
+    resolve correctly within the job's isolated workspace directory.
 
-    IMPORTANT: os.chdir() is process-wide. This context manager is
-    safe only when used in a single-threaded, single-task context.
-    The Celery worker enforces --concurrency=1 to guarantee this.
-    Do not use this in any async or multi-threaded context.
+    IMPORTANT: os.chdir() is process-wide. This is safe ONLY because
+    --concurrency=1 guarantees one Celery task runs at a time.
+    Do NOT increase concurrency without completing Phase 2 first
+    (replacing every relative path in black_box_core with explicit
+    base_dir parameters).
     """
     original_cwd = os.getcwd()
     os.makedirs(workspace_path, exist_ok=True)
@@ -60,14 +59,15 @@ def safe_workspace(workspace_path):
 
 
 # ---------------------------------------------------------
-# 2. CLASS OVERRIDE — Fix Hardcoded Output Path
+# 2. CLASS OVERRIDE — Fix Hardcoded Metadata Output Path
 # ---------------------------------------------------------
 class SafeMetadataGenerator(MetadataGenerator):
     """
-    Overrides the hardcoded metadata output path with a path
-    relative to the current safe workspace.
+    Overrides the hardcoded metadata output path in MetadataGenerator
+    with a path relative to the current CWD (i.e. the job workspace)
+    so metadata files land in jobs/{job_id}/metadata/ not a global dir.
     """
-    def __init__(self, dataset_path, dataset_name):
+    def __init__(self, dataset_path: str, dataset_name: str):
         super().__init__(dataset_path, dataset_name)
         self.output_dir = os.path.abspath("./metadata")
         os.makedirs(self.output_dir, exist_ok=True)
@@ -75,21 +75,25 @@ class SafeMetadataGenerator(MetadataGenerator):
             self.output_dir, f"{self.dataset_name}_metadata.pkl"
         )
 
-# Inject our safe class so runner.py uses it transparently
+# Inject our safe class so runner.py picks it up transparently
 runner.MetadataGenerator = SafeMetadataGenerator
 
 
 # ---------------------------------------------------------
-# 3. IMAGE HARVESTING
+# 3. IMAGE HARVESTING — job-scoped URLs
 # ---------------------------------------------------------
 
-def harvest_results(workspace_dir: str, n: int = 5) -> list:
+def harvest_results(workspace_dir: str, job_id: str, n: int = 5) -> list:
     """
-    Scans the outputs/heatmaps directory and returns up to n image pairs
-    where BOTH the overlay AND the heatmap exist.
+    Scans the job's outputs/heatmaps directory for completed LIME
+    explanation image pairs (overlay + heatmap).
 
-    Returns a list of dicts with URL paths (not OS paths) so the
-    frontend can render them via the static file server on port 8000.
+    Returns up to n dicts with URL paths scoped to /jobs/{job_id}/...
+    so the frontend resolves them through the /jobs static mount on
+    port 8000 rather than the old global /outputs mount.
+
+    Both files must exist for a pair to be included — partial outputs
+    (e.g. from a worker crash mid-LIME) are silently skipped.
     """
     overlay_dir = os.path.join(
         workspace_dir, "outputs", "heatmaps", "overlays"
@@ -109,17 +113,17 @@ def harvest_results(workspace_dir: str, n: int = 5) -> list:
 
         stem = fname.replace("_overlay.jpg", "")
         heatmap_fname = f"{stem}_heatmap.jpg"
-        heatmap_full = os.path.join(heatmap_dir, heatmap_fname)
+        heatmap_full  = os.path.join(heatmap_dir, heatmap_fname)
 
-        # Only include this image if BOTH files exist
+        # Only include pairs where BOTH files exist
         if not os.path.exists(heatmap_full):
             continue
 
         pairs.append({
-            "image_id": stem,
-            # URL paths served by port 8000's static mount at /outputs
-            "overlay_url": f"/outputs/heatmaps/overlays/{fname}",
-            "heatmap_url": f"/outputs/heatmaps/heatmap_images/{heatmap_fname}",
+            "image_id":    stem,
+            # Job-scoped URL paths — served by the /jobs static mount
+            "overlay_url": f"/jobs/{job_id}/outputs/heatmaps/overlays/{fname}",
+            "heatmap_url": f"/jobs/{job_id}/outputs/heatmaps/heatmap_images/{heatmap_fname}",
         })
 
         if len(pairs) == n:
@@ -140,7 +144,7 @@ def load_metrics(
 ) -> dict:
     """
     Reads the metrics JSON produced by the evaluation step.
-    Returns an empty dict if the file doesn't exist yet.
+    Returns an empty dict if the file does not exist yet.
     """
     metrics_file = os.path.join(
         workspace_dir,
@@ -159,63 +163,47 @@ def load_metrics(
 
 def run_blackbox_build(
     workspace_dir: str,
-    dataset_name: str = "CELEBA",
-    model_name: str = "RESNET",
-    similarity: str = "COSINE",
-    explainer: str = "LIME",
+    dataset_name:  str = "CELEBA",
+    model_name:    str = "RESNET",
+    similarity:    str = "COSINE",
+    explainer:     str = "LIME",
+    job_id:        str = "",
 ) -> dict:
     """
-    Runs the full black-box build pipeline synchronously.
+    Runs the full black-box build pipeline synchronously inside an
+    isolated per-job workspace.
 
-    Called by the Celery task (run_blackbox_pipeline in tasks.py).
+    job_id is threaded through to harvest_results() so the returned
+    image URLs correctly reference /jobs/{job_id}/outputs/...
 
-    Pipeline steps (delegated to Runner.run()):
-        1. Embedding extraction
-        2. FAISS index build
-        3. Metadata generation
-        4. Retrieval evaluation
-        5. Explainability (LIME / SHAP / RISE)
-
-    Returns:
-        dict with keys:
-            dataset_name, model_name, similarity, explainer — config echo
-            metrics  — dict loaded from JSON report (empty if not generated)
-            images   — list of {image_id, overlay_url, heatmap_url}
-
-    Raises:
-        Any exception from the pipeline.
-        The Celery task re-raises to mark the task FAILURE.
-        No exception is swallowed here — the caller (Celery) handles
-        all exception-to-state mapping.
-
-    NOTE: This function is NOT responsible for job tracking.
-    Status is entirely managed by Celery + Redis.
+    Called exclusively by the Celery task (run_blackbox_pipeline in
+    tasks.py). Raises on any pipeline failure — Celery marks FAILURE.
     """
     print(
         f"[Adapter] Build starting — "
         f"dataset={dataset_name} model={model_name} "
-        f"similarity={similarity} explainer={explainer}"
+        f"similarity={similarity} explainer={explainer} "
+        f"workspace={workspace_dir}"
     )
 
     with safe_workspace(workspace_dir):
         pipeline_runner = Runner()
 
         # Bypass CLI prompts by injecting values directly
-        pipeline_runner.dataset_name     = dataset_name
-        pipeline_runner.model_name       = model_name
+        pipeline_runner.dataset_name       = dataset_name
+        pipeline_runner.model_name         = model_name
         pipeline_runner.similarity_measure = similarity
-        pipeline_runner.explain_model    = explainer
+        pipeline_runner.explain_model      = explainer
 
         # THE HEAVY WORK — may take 10–30 minutes
         pipeline_runner.run()
 
-    # Harvest outputs after CWD is restored
+    # Harvest outputs after CWD is restored to /app
     metrics = load_metrics(workspace_dir, model_name, dataset_name, similarity)
-    images  = harvest_results(workspace_dir, n=5)
+    images  = harvest_results(workspace_dir, job_id=job_id, n=5)
 
     print(
-        f"[Adapter] Build completed — "
-        f"images_harvested={len(images)}"
+        f"[Adapter] Build completed — images_harvested={len(images)}"
     )
 
     return {
@@ -229,21 +217,28 @@ def run_blackbox_build(
 
 
 # ---------------------------------------------------------
-# 6. INFERENCE (Unchanged from original)
+# 6. INFERENCE
 # ---------------------------------------------------------
 
 def run_blackbox_inference(
-    workspace_dir: str,
+    workspace_dir:    str,
     query_image_path: str,
-    dataset_name: str = "CELEBA",
-    model_name: str = "RESNET",
-    similarity: str = "COSINE",
+    dataset_name:     str = "CELEBA",
+    model_name:       str = "RESNET",
+    similarity:       str = "COSINE",
 ) -> dict:
     """
-    Runs inference using the pre-built index.
-    Unchanged from original — infer mode is not affected by Celery migration.
+    Runs face retrieval inference against the FAISS index built in
+    the given job workspace.
+
+    workspace_dir must point to a completed build's workspace so that
+    embeddings/ and faiss_indexes/ sub-directories exist.
     """
-    print("[Adapter] Starting Black-Box Inference")
+    print(
+        f"[Adapter] Starting inference — "
+        f"dataset={dataset_name} model={model_name} "
+        f"workspace={workspace_dir}"
+    )
 
     with safe_workspace(workspace_dir):
         infer = Inference(
@@ -256,6 +251,6 @@ def run_blackbox_inference(
         results = infer.predict(query_image_path)
 
     return {
-        "status": "success",
+        "status":  "success",
         "matches": results,
     }

@@ -1,24 +1,14 @@
 # backend/black_box_service/mcp_tools.py
 #
 # Exposes the black-box pipeline as three MCP tools.
-# Pure interface layer — no ML pipeline code lives here.
 #
-# Changes from original version:
-#   - _build_lock (threading.Lock) REMOVED.
-#     Concurrency control is now a Redis SETNX lock — survives restarts,
-#     visible across processes, atomically set-if-not-exists.
-#
-#   - run_build now:
-#       1. Checks Redis for an active build (non-blocking)
-#       2. Acquires Redis lock with a temp placeholder (atomic)
-#       3. Dispatches run_blackbox_pipeline.delay() (Celery)
-#       4. Updates lock to real task_id
-#       5. Registers task_id so get_job_status can detect PENDING vs unknown
-#
-#   - get_job_status now reads AsyncResult(task_id) from Celery/Redis
-#     instead of reading a JSON file from disk.
-#
-#   - run_inference is UNCHANGED.
+# Phase 1 multi-user changes:
+#   - Build lock (Redis SETNX) completely removed.
+#   - run_build dispatches directly to Celery. Multiple calls are accepted;
+#     jobs queue in Redis and execute one at a time (--concurrency=1).
+#   - "rejected" status is gone — every submission gets a job_id immediately.
+#   - run_inference now requires job_id to locate the correct per-job workspace.
+#   - WORKSPACE_DIR replaced by JOBS_BASE_DIR.
 
 import os
 
@@ -28,19 +18,13 @@ from fastmcp import FastMCP
 from backend.celery_app import celery_app
 from backend.black_box_service.adapter import run_blackbox_inference
 from backend.black_box_service.redis_utils import (
-    acquire_build_lock,
-    update_build_lock,
-    release_build_lock,
-    get_active_task_id,
     register_task,
-    get_redis_client,
     get_task_status_dict,
-    BUILD_LOCK_KEY,
-    BUILD_LOCK_TTL,
 )
 
-# Must match WORKSPACE_DIR in server.py
-WORKSPACE_DIR = os.path.abspath("./backend/storage/shared_workspace")
+# Base directory that contains one sub-directory per job.
+# Computed at import time while CWD is still /app.
+JOBS_BASE_DIR = os.path.abspath("./backend/storage/shared_workspace/jobs")
 
 # ----------------------------------------------------------
 # MCP server instance
@@ -49,9 +33,10 @@ mcp = FastMCP(
     name="black-box-pipeline",
     instructions=(
         "Provides tools to run the XAI black-box face recognition pipeline. "
-        "Use run_build to start a pipeline job and receive a job_id. "
-        "Poll get_job_status until status is 'completed' or 'failed'. "
-        "Use run_inference for single-image retrieval after a build."
+        "Use run_build to start a pipeline job and receive a job_id immediately. "
+        "Multiple jobs can be submitted concurrently — they queue and execute "
+        "sequentially. Poll get_job_status with the job_id to track progress. "
+        "Use run_inference with a completed job_id for single-image retrieval."
     ),
 )
 
@@ -63,79 +48,27 @@ mcp = FastMCP(
 @mcp.tool()
 def run_build(
     dataset_name: str,
-    model_name: str,
-    similarity: str,
-    explainer: str,
+    model_name:   str,
+    similarity:   str,
+    explainer:    str,
 ) -> dict:
     """
     Start the full black-box build pipeline as a background Celery job.
 
+    Multiple calls are accepted without rejection. Jobs queue in the
+    Celery/Redis queue and execute one at a time in submission order.
+
     Steps fired in the background:
         embedding extraction → FAISS indexing → evaluation → LIME explanations
 
-    Returns a job_id immediately. The pipeline may take 10–30 minutes.
+    Returns a job_id immediately. Pipeline may take 10–30 minutes.
     Poll get_job_status with this job_id to track progress.
-
-    Only one build may run at a time. A second concurrent call returns
-    status "rejected" with the active_job_id — poll that instead of
-    starting a new build.
-
-    Concurrency control uses a Redis SETNX lock (not a threading.Lock)
-    so it survives service restarts and is visible across processes.
     """
     # Lazy import avoids circular import at module load time.
-    # (tasks.py imports from adapter.py which imports from this file's
-    # sibling modules — lazy import breaks the cycle at runtime.)
     from backend.black_box_service.tasks import run_blackbox_pipeline
 
-    # ----------------------------------------------------------
-    # Step 1 — Non-blocking check: is another build running?
-    #
-    # This is a fast-path rejection before attempting lock acquisition.
-    # Not strictly necessary (acquire_build_lock handles the real race),
-    # but gives a cleaner error message with the active_job_id included.
-    # ----------------------------------------------------------
-    active_task_id = get_active_task_id()
-    if active_task_id:
-        return {
-            "status": "rejected",
-            "message": (
-                "A build is already in progress. "
-                "Poll get_job_status with the existing job_id, "
-                "or wait for it to complete before starting a new build."
-            ),
-            "active_job_id": active_task_id,
-        }
-
-    # ----------------------------------------------------------
-    # Step 2 — Atomic lock acquisition
-    #
-    # SET NX EX: set key only if it doesn't exist, with TTL.
-    # Atomic at the Redis level — no race condition possible.
-    # We use a temporary placeholder so that even if dispatch fails
-    # below, any concurrent caller sees the lock as held.
-    # ----------------------------------------------------------
-    if not acquire_build_lock(placeholder="acquiring"):
-        # Another request acquired the lock between our check and here.
-        active_task_id = get_active_task_id()
-        return {
-            "status": "rejected",
-            "message": (
-                "A build started concurrently. "
-                "Poll get_job_status with the existing job_id."
-            ),
-            "active_job_id": active_task_id or "unknown",
-        }
-
-    # ----------------------------------------------------------
-    # Step 3 — Dispatch Celery task
-    #
-    # .delay() is asynchronous — returns immediately with a task
-    # handle. The task is placed in the Redis queue and picked up
-    # by the Celery worker (running as a separate Docker service).
-    # ----------------------------------------------------------
     try:
-        task = run_blackbox_pipeline.delay(
+        task    = run_blackbox_pipeline.delay(
             dataset_name=dataset_name,
             model_name=model_name,
             similarity=similarity,
@@ -144,31 +77,16 @@ def run_build(
         task_id = task.id
 
     except Exception as e:
-        # Dispatch failed (e.g. Redis unreachable) — release lock
-        # so the caller can retry rather than being permanently blocked.
-        release_build_lock()
+        # Dispatch failed (e.g. Redis unreachable) — report immediately
+        # rather than leaving the caller with no feedback.
         print(f"[MCP:run_build] Dispatch failed: {e}")
         return {
-            "status": "failed",
+            "status":  "failed",
             "message": f"Failed to dispatch build task: {type(e).__name__}: {e}",
         }
 
-    # ----------------------------------------------------------
-    # Step 4 — Update lock with real task_id
-    #
-    # Now that we have the Celery-assigned task_id, replace the
-    # "acquiring" placeholder so get_active_task_id() returns
-    # the real job_id that callers can poll.
-    # ----------------------------------------------------------
-    update_build_lock(task_id)
-
-    # ----------------------------------------------------------
-    # Step 5 — Register task_id
-    #
-    # Celery returns PENDING for both "task is queued" and "unknown
-    # task ID". We add the task_id to our known-tasks Redis set so
-    # get_job_status can distinguish them.
-    # ----------------------------------------------------------
+    # Register task_id so get_task_status_dict can distinguish PENDING
+    # (genuinely queued) from PENDING (unknown ID).
     register_task(task_id)
 
     print(
@@ -181,8 +99,9 @@ def run_build(
         "status":  "processing",
         "job_id":  task_id,
         "message": (
-            f"Build started in background. "
-            f"Poll get_job_status with job_id='{task_id}'."
+            f"Build queued. Poll get_job_status with job_id='{task_id}'. "
+            f"If another job is running, this one will start automatically "
+            f"when the worker is free."
         ),
     }
 
@@ -196,14 +115,13 @@ def get_job_status(job_id: str) -> dict:
     """
     Return the current status of a build job.
 
-    Reads from Celery's Redis result backend via AsyncResult.
-    No file I/O — status is always in Redis.
+    Reads from Celery's Redis result backend — no file I/O.
 
     Possible status values:
         processing  — pipeline is queued or actively running
         completed   — pipeline finished; metrics and image URLs included
         failed      — pipeline crashed; error message included
-        not_found   — job_id was never registered or has expired (24h)
+        not_found   — job_id never registered or result expired (24h TTL)
     """
     async_result = AsyncResult(job_id, app=celery_app)
     return get_task_status_dict(async_result, job_id)
@@ -214,13 +132,15 @@ def get_job_status(job_id: str) -> dict:
 # ----------------------------------------------------------
 
 @mcp.tool()
-def run_inference(query_image_path: str) -> dict:
+def run_inference(query_image_path: str, job_id: str) -> dict:
     """
-    Run face retrieval inference for a single query image.
+    Run face retrieval inference for a single query image against the
+    FAISS index built by the specified job.
 
-    Searches the FAISS index built by a previous run_build call.
-    Requires the build to have completed successfully at least once.
+    job_id: the job_id returned by a completed run_build call.
+    query_image_path: absolute path to the query image on the server.
 
+    Requires the build to have completed successfully (status = completed).
     Returns top-k matches with similarity scores and matched image paths.
     """
     if not os.path.exists(query_image_path):
@@ -229,9 +149,20 @@ def run_inference(query_image_path: str) -> dict:
             "error":  f"Image not found at path: {query_image_path}",
         }
 
+    workspace = os.path.join(JOBS_BASE_DIR, job_id)
+
+    if not os.path.isdir(workspace):
+        return {
+            "status": "failed",
+            "error": (
+                f"No workspace found for job_id='{job_id}'. "
+                "Submit a build via run_build and wait for it to complete."
+            ),
+        }
+
     try:
         result = run_blackbox_inference(
-            workspace_dir=WORKSPACE_DIR,
+            workspace_dir=workspace,
             query_image_path=query_image_path,
         )
         return result
