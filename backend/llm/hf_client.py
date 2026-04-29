@@ -186,7 +186,7 @@ _llm_cache: dict = {}
 def get_llm(
     provider: str = None,
     temperature: float = 0.2,
-    max_new_tokens: int = 512,
+    max_new_tokens: int = 1500,
 ):
     """
     Returns an LLM client, creating it on first call and caching for reuse.
