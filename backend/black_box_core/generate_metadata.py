@@ -1,27 +1,36 @@
+# generate_metadata.py
+#
+# Production-safe metadata generator.
+# Env-based paths, structured returns, resume-safe.
+
 import os
 import pickle
 
 
+# ==========================================================
+# Environment-Based Base Directory
+# ==========================================================
+
+BASE_METADATA_DIR = os.getenv("BASE_METADATA_DIR", "metadata")
+
+
 class MetadataGenerator:
     """
-    Generic metadata generator for ANY dataset structure.
+    Production-safe metadata generator.
 
-    Works for:
-        - Flat datasets (CelebA style)
-        - Identity folder datasets (VGGFace2 style)
-
-    All metadata files are saved inside:
-        C:/Users/abdul/Desktop/XAI Project/metadata
+    - No hardcoded paths
+    - Resume-safe
+    - API structured response
+    - Works for flat & identity-folder datasets
     """
 
-    def __init__(self, dataset_path, dataset_name):
+    def __init__(self, dataset_path: str, dataset_name: str):
 
         self.dataset_path = os.path.abspath(dataset_path)
         self.dataset_name = dataset_name.lower()
 
-        # ✅ Fixed global metadata directory
-        self.output_dir = os.path.abspath("metadata")
-
+        # Deployment-safe metadata directory
+        self.output_dir = os.path.join(BASE_METADATA_DIR)
         os.makedirs(self.output_dir, exist_ok=True)
 
         self.output_path = os.path.join(
@@ -33,89 +42,104 @@ class MetadataGenerator:
     # GENERATE METADATA
     # ----------------------------------------------------------
 
-    def generate(self, overwrite=False):
+    def generate(self, overwrite: bool = False):
+        try:
 
-        # ✅ Resume-safe check
-        if os.path.exists(self.output_path) and not overwrite:
-            print(f"✅ Metadata already exists at: {self.output_path}")
-            print("⏩ Skipping generation (use overwrite=True to regenerate).")
-            return self.output_path
+            # Resume-safe check
+            if os.path.exists(self.output_path) and not overwrite:
+                return {
+                    "status": "success",
+                    "summary": "Metadata already exists. Skipped generation.",
+                    "raw_output": {
+                        "metadata_path": self.output_path,
+                        "dataset": self.dataset_name
+                    }
+                }
 
-        print(f"\n🔄 Generating metadata for dataset: {self.dataset_name}")
-        print(f"📂 Scanning dataset path: {self.dataset_path}")
+            if not os.path.exists(self.dataset_path):
+                raise FileNotFoundError(
+                    f"Dataset path not found: {self.dataset_path}"
+                )
 
-        if not os.path.exists(self.dataset_path):
-            raise FileNotFoundError(
-                f"❌ Dataset path not found: {self.dataset_path}"
-            )
+            paths = []
+            labels = []
+            label_counter = 0
 
-        paths = []
-        labels = []
+            subfolders = [
+                d for d in os.listdir(self.dataset_path)
+                if os.path.isdir(os.path.join(self.dataset_path, d))
+            ]
 
-        label_counter = 0
+            # ------------------------------------------------------
+            # CASE 1 — Identity Folder Dataset
+            # ------------------------------------------------------
+            if subfolders:
 
-        subfolders = [
-            d for d in os.listdir(self.dataset_path)
-            if os.path.isdir(os.path.join(self.dataset_path, d))
-        ]
+                for identity in sorted(subfolders):
 
-        # ------------------------------------------------------
-        # CASE 1 — Identity folder dataset
-        # ------------------------------------------------------
-        if subfolders:
+                    identity_path = os.path.join(self.dataset_path, identity)
 
-            print("🔎 Detected identity-folder dataset structure.")
+                    image_files = [
+                        f for f in os.listdir(identity_path)
+                        if f.lower().endswith((".jpg", ".jpeg", ".png"))
+                    ]
 
-            for identity in sorted(subfolders):
+                    for img in sorted(image_files):
+                        full_path = os.path.abspath(
+                            os.path.join(identity_path, img)
+                        )
+                        paths.append(full_path)
+                        labels.append(label_counter)
 
-                identity_path = os.path.join(self.dataset_path, identity)
+                    label_counter += 1
+
+                dataset_structure = "identity_folder"
+
+            # ------------------------------------------------------
+            # CASE 2 — Flat Dataset
+            # ------------------------------------------------------
+            else:
 
                 image_files = [
-                    f for f in os.listdir(identity_path)
+                    f for f in os.listdir(self.dataset_path)
                     if f.lower().endswith((".jpg", ".jpeg", ".png"))
                 ]
 
-                for img in sorted(image_files):
+                for idx, img in enumerate(sorted(image_files)):
                     full_path = os.path.abspath(
-                        os.path.join(identity_path, img)
+                        os.path.join(self.dataset_path, img)
                     )
                     paths.append(full_path)
-                    labels.append(label_counter)
+                    labels.append(idx)
 
-                label_counter += 1
+                dataset_structure = "flat"
 
-        # ------------------------------------------------------
-        # CASE 2 — Flat dataset
-        # ------------------------------------------------------
-        else:
+            if len(paths) == 0:
+                raise ValueError("No images found in dataset.")
 
-            print("🔎 Detected flat dataset structure.")
+            metadata = {
+                "paths": paths,
+                "labels": labels
+            }
 
-            image_files = [
-                f for f in os.listdir(self.dataset_path)
-                if f.lower().endswith((".jpg", ".jpeg", ".png"))
-            ]
+            with open(self.output_path, "wb") as f:
+                pickle.dump(metadata, f)
 
-            for idx, img in enumerate(sorted(image_files)):
-                full_path = os.path.abspath(
-                    os.path.join(self.dataset_path, img)
-                )
-                paths.append(full_path)
-                labels.append(idx)
+            return {
+                "status": "success",
+                "summary": "Metadata generated successfully.",
+                "raw_output": {
+                    "metadata_path": self.output_path,
+                    "dataset": self.dataset_name,
+                    "dataset_structure": dataset_structure,
+                    "total_images": len(paths),
+                    "total_labels": len(set(labels))
+                }
+            }
 
-        if len(paths) == 0:
-            raise ValueError("❌ No images found in dataset.")
-
-        metadata = {
-            "paths": paths,
-            "labels": labels
-        }
-
-        with open(self.output_path, "wb") as f:
-            pickle.dump(metadata, f)
-
-        print(f"\n✅ Metadata successfully saved!")
-        print(f"📂 Location: {self.output_path}")
-        print(f"🖼️ Total images indexed: {len(paths)}")
-
-        return self.output_path
+        except Exception as e:
+            return {
+                "status": "failure",
+                "summary": str(e),
+                "raw_output": {}
+            }

@@ -199,12 +199,14 @@ class BlackBoxNode:
             # Build completed successfully
             # --------------------------------------------------
             if job_status == "completed":
-                metrics = job_data.get("metrics", {})
-                images  = job_data.get("images",  [])
+                metrics     = job_data.get("metrics", {})
+                xai_metrics = job_data.get("xai_metrics", {})
+                images      = job_data.get("images",  [])
 
                 summary = _build_summary(
                     wi.dataset_name, wi.model_name,
-                    wi.similarity, metrics, images,
+                    wi.similarity, wi.explainer,
+                    metrics, xai_metrics, images,
                 )
 
                 return {
@@ -219,6 +221,7 @@ class BlackBoxNode:
                             "similarity":   wi.similarity,
                             "explainer":    wi.explainer,
                             "metrics":      metrics,
+                            "xai_metrics":  xai_metrics,
                             "images":       images,
                         },
                     )
@@ -270,7 +273,9 @@ def _build_summary(
     dataset_name: str,
     model_name: str,
     similarity: str,
+    explainer: str,
     metrics: dict,
+    xai_metrics: dict,
     images: list,
 ) -> str:
     lines = [
@@ -278,6 +283,7 @@ def _build_summary(
         f"  Dataset   : {dataset_name}",
         f"  Model     : {model_name}",
         f"  Similarity: {similarity}",
+        f"  Explainer : {explainer}",
         "",
         "Retrieval Metrics:",
     ]
@@ -291,6 +297,20 @@ def _build_summary(
                 lines.append(f"  {key}: {value}")
     else:
         lines.append("  No metrics available.")
+
+    # XAI Metrics
+    if xai_metrics:
+        lines.append("")
+        lines.append("XAI Evaluation Metrics:")
+        for category, data in xai_metrics.items():
+            if isinstance(data, dict) and "error" not in data:
+                for key, value in data.items():
+                    if isinstance(value, float):
+                        lines.append(f"  {category}.{key}: {value:.4f}")
+                    else:
+                        lines.append(f"  {category}.{key}: {value}")
+            elif isinstance(data, dict) and "error" in data:
+                lines.append(f"  {category}: error - {data['error']}")
 
     lines.append("")
     lines.append(f"Explainability images generated: {len(images)}")

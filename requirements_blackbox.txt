@@ -13,6 +13,8 @@ matplotlib
 tqdm
 scikit-image
 facenet-pytorch
+shap
+scipy
 fastmcp>=0.4.0
 
 # ------------------------------------------------------------------

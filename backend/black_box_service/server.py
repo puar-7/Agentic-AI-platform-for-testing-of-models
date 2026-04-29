@@ -49,10 +49,10 @@ app.mount("/mcp", mcp_app)
 # ---------------------------------------------------------
 
 class BuildRequest(BaseModel):
-    dataset_name: str = "CELEBA"
-    model_name:   str = "RESNET"
-    similarity:   str = "COSINE"
-    explainer:    str = "LIME"
+    dataset_name: str = "CELEBA"    # CELEBA, VGGFACE2, DIGIFACE, LFW
+    model_name:   str = "RESNET"    # RESNET, FACENET, VGGFACE
+    similarity:   str = "COSINE"    # COSINE, EUCLIDEAN
+    explainer:    str = "LIME"      # LIME, SHAP, RISE
 
 
 class InferRequest(BaseModel):

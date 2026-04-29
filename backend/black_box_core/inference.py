@@ -1,10 +1,14 @@
 # inference.py
+#
+# Real-world retrieval system for single-image queries.
+# Uses centralized transforms and explicit device placement.
 
 import os
 import numpy as np
 import torch
 from PIL import Image
-from torchvision import transforms
+
+from utils.transforms import get_transform
 
 from core.model_loader import ModelLoader
 from core.faiss_index import FaissIndex
@@ -37,10 +41,12 @@ class Inference:
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
 
         self.embedding_prefix = f"{self.model_name.lower()}_{self.dataset_name.lower()}"
+
         self.embedding_file = os.path.join(
             "embeddings",
             f"{self.embedding_prefix}_final.npz"
         )
+
         self.index_file = os.path.join(
             "faiss_indexes",
             f"{self.embedding_prefix}_{self.similarity.lower()}.index"
@@ -52,7 +58,8 @@ class Inference:
         self.labels = None
         self.paths = None
 
-        self.transform = self._get_transform()
+        # Centralized transform
+        self.transform = get_transform(self.model_name)
 
     # ----------------------------------------------------------
     # Load Components
@@ -61,16 +68,17 @@ class Inference:
     def load_system(self):
 
         # ---------- Load Model ----------
-        print(" Loading model...")
+        print("Loading model...")
         model_loader = ModelLoader(self.model_name)
         self.model = model_loader.get_model()
+        self.model.to(self.device)
         self.model.eval()
 
         # ---------- Load Embeddings Metadata ----------
         if not os.path.exists(self.embedding_file):
             raise FileNotFoundError("Embeddings file not found.")
 
-        print(" Loading embeddings metadata...")
+        print("Loading embeddings metadata...")
         data = np.load(self.embedding_file, allow_pickle=True)
 
         self.embeddings = data["embeddings"].astype("float32")
@@ -83,7 +91,7 @@ class Inference:
         if not os.path.exists(self.index_file):
             raise FileNotFoundError("FAISS index file not found.")
 
-        print(" Loading FAISS index...")
+        print("Loading FAISS index...")
         self.faiss_index = FaissIndex(
             dim=embedding_dim,
             similarity=self.similarity,
@@ -91,36 +99,7 @@ class Inference:
         )
         self.faiss_index.load(self.index_file)
 
-        print(" System loaded successfully.\n")
-
-    # ----------------------------------------------------------
-    # Preprocessing
-    # ----------------------------------------------------------
-
-    def _get_transform(self):
-
-        if self.model_name == "FACENET":
-            return transforms.Compose([
-                transforms.Resize((160, 160)),
-                transforms.ToTensor(),
-                transforms.Normalize(
-                    mean=[0.5, 0.5, 0.5],
-                    std=[0.5, 0.5, 0.5]
-                )
-            ])
-
-        elif self.model_name == "RESNET":
-            return transforms.Compose([
-                transforms.Resize((224, 224)),
-                transforms.ToTensor(),
-                transforms.Normalize(
-                    mean=[0.485, 0.456, 0.406],
-                    std=[0.229, 0.224, 0.225]
-                )
-            ])
-
-        else:
-            raise ValueError("Unsupported model.")
+        print("System loaded successfully.\n")
 
     # ----------------------------------------------------------
     # Extract Embedding From Query Image
@@ -130,9 +109,11 @@ class Inference:
     def _extract_query_embedding(self, image_path: str):
 
         image = Image.open(image_path).convert("RGB")
+
         image_tensor = self.transform(image).unsqueeze(0).to(self.device)
 
         embedding = self.model(image_tensor)
+
         embedding = embedding.detach().cpu().numpy().astype("float32")
 
         return embedding
@@ -146,7 +127,7 @@ class Inference:
         if self.model is None or self.faiss_index is None:
             raise RuntimeError("Call load_system() before prediction.")
 
-        print(f"\n🔍 Query Image: {image_path}")
+        print(f"\nQuery Image: {image_path}")
 
         query_embedding = self._extract_query_embedding(image_path)
 

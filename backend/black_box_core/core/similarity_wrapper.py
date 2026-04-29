@@ -1,25 +1,33 @@
 # similarity_wrapper.py
+#
+# Converts embedding model into scalar similarity function.
+# Used by LIME, SHAP, RISE, and faithfulness evaluation.
+#
+# Key fixes over original:
+#   - Converts numpy images to PIL before transform (prevents crash)
+#   - Explicitly places model on device at init
 
 import torch
 import numpy as np
 import faiss
+from PIL import Image
 
 
 class SimilarityWrapper:
     """
     Converts embedding model into scalar similarity function.
 
-    This is required for:
+    Used in:
         - LIME
         - SHAP
         - RISE
-        - Any explainability method
+        - Faithfulness evaluation
 
     Input:
         image (numpy H,W,3 or batch N,H,W,3)
 
     Output:
-        similarity score (scalar or batch of scalars)
+        similarity score (scalar or batch)
     """
 
     SUPPORTED_SIMILARITIES = ["COSINE", "EUCLIDEAN"]
@@ -32,67 +40,69 @@ class SimilarityWrapper:
         device: str = None,
         transform=None,
     ):
-        self.model = model
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.model = model.to(self.device)
+        self.model.eval()
+
         self.similarity = similarity.upper()
-        self.transform = transform  # Optional preprocessing pipeline
+        self.transform = transform  # MUST come from outside
 
         if self.similarity not in self.SUPPORTED_SIMILARITIES:
             raise ValueError(
                 f"Similarity must be one of {self.SUPPORTED_SIMILARITIES}"
             )
 
-        self.model.eval()
-
-        # Store target embedding properly
+        # Store target embedding
         self.target_embedding = target_embedding.astype("float32").reshape(1, -1)
 
         if self.similarity == "COSINE":
             faiss.normalize_L2(self.target_embedding)
 
     # ----------------------------------------------------------
-    # Forward Call
+    # CORE CALL
     # ----------------------------------------------------------
 
     @torch.no_grad()
     def __call__(self, image_numpy: np.ndarray):
         """
-        Input:
-            image_numpy:
-                - (H, W, 3)
-                OR
-                - (N, H, W, 3)
-
-        Returns:
-            scalar similarity (if single image)
-            OR
-            numpy array of similarities (if batch)
+        Handles both single image and batch input.
         """
 
-        # Ensure batch dimension
+        # ------------------------------------------------------
+        # Ensure batch format
+        # ------------------------------------------------------
         if image_numpy.ndim == 3:
             image_numpy = np.expand_dims(image_numpy, axis=0)
 
         batch_size = image_numpy.shape[0]
 
-        # Convert to tensor
-        images = []
+        # ------------------------------------------------------
+        # Preprocess images
+        # ------------------------------------------------------
+        processed_images = []
 
         for img in image_numpy:
+            # CRITICAL FIX: Always convert to PIL before transform
+            img_pil = Image.fromarray(img.astype(np.uint8))
+
             if self.transform:
-                img = self.transform(img)
+                img_tensor = self.transform(img_pil)
             else:
-                img = torch.tensor(img).permute(2, 0, 1).float() / 255.0
+                img_tensor = torch.tensor(img).permute(2, 0, 1).float() / 255.0
 
-            images.append(img)
+            processed_images.append(img_tensor)
 
-        image_tensor = torch.stack(images).to(self.device)
+        image_tensor = torch.stack(processed_images).to(self.device)
 
+        # ------------------------------------------------------
         # Extract embeddings
+        # ------------------------------------------------------
         embeddings = self.model(image_tensor)
         embeddings = embeddings.detach().cpu().numpy().astype("float32")
 
-        # Similarity computation
+        # ------------------------------------------------------
+        # Compute similarity
+        # ------------------------------------------------------
         if self.similarity == "COSINE":
             faiss.normalize_L2(embeddings)
             scores = np.dot(embeddings, self.target_embedding.T).squeeze()
@@ -101,9 +111,11 @@ class SimilarityWrapper:
             distances = np.linalg.norm(
                 embeddings - self.target_embedding, axis=1
             )
-            scores = -distances  # Negative because higher is better
+            scores = -distances  # higher is better
 
-        # Return scalar if single input
+        # ------------------------------------------------------
+        # Output formatting
+        # ------------------------------------------------------
         if batch_size == 1:
             return float(scores)
 

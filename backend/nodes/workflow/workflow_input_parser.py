@@ -60,8 +60,8 @@ class WorkflowInputParserNode:
     # Static built-in modes — always valid regardless of plugin registry
     STATIC_EXECUTION_MODES = {"white", "black", "both"}
 
-    ALLOWED_DATASETS     = {"CELEBA", "VGGFACE2", "DIGIFACE"}
-    ALLOWED_MODELS       = {"RESNET", "FACENET"}
+    ALLOWED_DATASETS     = {"CELEBA", "VGGFACE2", "DIGIFACE", "LFW"}
+    ALLOWED_MODELS       = {"RESNET", "FACENET", "VGGFACE"}
     ALLOWED_SIMILARITIES = {"COSINE", "EUCLIDEAN"}
     ALLOWED_EXPLAINERS   = {"LIME", "SHAP", "RISE"}
 

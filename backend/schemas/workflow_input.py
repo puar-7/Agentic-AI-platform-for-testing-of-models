@@ -13,14 +13,14 @@ class WorkflowInput(BaseModel):
     using the live MongoDB plugin registry.
     """
 
-    dataset_name: Literal["CELEBA", "VGGFACE2", "DIGIFACE"] = Field(
+    dataset_name: Literal["CELEBA", "VGGFACE2", "DIGIFACE", "LFW"] = Field(
         ...,
-        description="Supported datasets: CELEBA, VGGFACE2, DIGIFACE"
+        description="Supported datasets: CELEBA, VGGFACE2, DIGIFACE, LFW"
     )
 
-    model_name: Literal["RESNET", "FACENET"] = Field(
+    model_name: Literal["RESNET", "FACENET", "VGGFACE"] = Field(
         ...,
-        description="Supported models: RESNET, FACENET"
+        description="Supported models: RESNET, FACENET, VGGFACE"
     )
 
     target_variable: Optional[str] = Field(

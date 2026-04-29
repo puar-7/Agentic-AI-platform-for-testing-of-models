@@ -1,15 +1,13 @@
 # backend/black_box_service/adapter.py
 #
-# Phase 1 multi-user changes:
-#   - run_blackbox_build() accepts a job_id parameter, forwarded to
-#     harvest_results() so image URLs are scoped to the job's workspace.
-#   - harvest_results() produces /jobs/{job_id}/outputs/... URLs instead
-#     of /outputs/... so the frontend reads images from the per-job static
-#     mount rather than a shared global directory.
-#   - WORKSPACE_DIR constant removed — callers always pass workspace_dir
-#     explicitly.
-#   - safe_workspace(), SafeMetadataGenerator, load_metrics(), and
-#     run_blackbox_inference() are otherwise unchanged.
+# Service adapter — bridges the Celery task layer with black_box_core.
+#
+# DRDO XAI integration changes:
+#   - Runner now uses path-based model_path + model_name fallback
+#   - Runner uses explain_method instead of explain_model
+#   - SafeMetadataGenerator updated for dict return format
+#   - harvest_results supports LIME / SHAP / RISE output directories
+#   - load_xai_metrics reads XAI evaluation reports
 
 import os
 import sys
@@ -80,56 +78,94 @@ runner.MetadataGenerator = SafeMetadataGenerator
 
 
 # ---------------------------------------------------------
-# 3. IMAGE HARVESTING — job-scoped URLs
+# 3. IMAGE HARVESTING — job-scoped URLs (multi-method)
 # ---------------------------------------------------------
 
-def harvest_results(workspace_dir: str, job_id: str, n: int = 5) -> list:
+def harvest_results(workspace_dir: str, job_id: str, explainer: str = "LIME", n: int = 5) -> list:
     """
-    Scans the job's outputs/heatmaps directory for completed LIME
-    explanation image pairs (overlay + heatmap).
+    Scans the job's outputs/heatmaps directory for completed
+    explanation image pairs.
+
+    Supports LIME, SHAP, and RISE output directories:
+        LIME → outputs/heatmaps/
+        SHAP → outputs/heatmaps_shap/
+        RISE → outputs/heatmaps_rise/
 
     Returns up to n dicts with URL paths scoped to /jobs/{job_id}/...
-    so the frontend resolves them through the /jobs static mount on
-    port 8000 rather than the old global /outputs mount.
-
-    Both files must exist for a pair to be included — partial outputs
-    (e.g. from a worker crash mid-LIME) are silently skipped.
+    so the frontend resolves them through the /jobs static mount.
     """
-    overlay_dir = os.path.join(
-        workspace_dir, "outputs", "heatmaps", "overlays"
-    )
-    heatmap_dir = os.path.join(
-        workspace_dir, "outputs", "heatmaps", "heatmap_images"
-    )
+    explainer_upper = explainer.upper()
 
-    if not os.path.exists(overlay_dir):
-        return []
+    if explainer_upper == "LIME":
+        heatmap_base = os.path.join(workspace_dir, "outputs", "heatmaps")
+    elif explainer_upper == "SHAP":
+        heatmap_base = os.path.join(workspace_dir, "outputs", "heatmaps_shap")
+    elif explainer_upper == "RISE":
+        heatmap_base = os.path.join(workspace_dir, "outputs", "heatmaps_rise")
+    else:
+        heatmap_base = os.path.join(workspace_dir, "outputs", "heatmaps")
 
-    pairs = []
+    # LIME uses overlays + heatmap_images dirs
+    # SHAP/RISE use only heatmap_images dir
+    if explainer_upper == "LIME":
+        overlay_dir = os.path.join(heatmap_base, "overlays")
+        heatmap_dir = os.path.join(heatmap_base, "heatmap_images")
 
-    for fname in sorted(os.listdir(overlay_dir)):
-        if not fname.endswith("_overlay.jpg"):
-            continue
+        if not os.path.exists(overlay_dir):
+            return []
 
-        stem = fname.replace("_overlay.jpg", "")
-        heatmap_fname = f"{stem}_heatmap.jpg"
-        heatmap_full  = os.path.join(heatmap_dir, heatmap_fname)
+        pairs = []
+        for fname in sorted(os.listdir(overlay_dir)):
+            if not fname.endswith("_overlay.jpg"):
+                continue
 
-        # Only include pairs where BOTH files exist
-        if not os.path.exists(heatmap_full):
-            continue
+            stem = fname.replace("_overlay.jpg", "")
+            heatmap_fname = f"{stem}_heatmap.jpg"
+            heatmap_full = os.path.join(heatmap_dir, heatmap_fname)
 
-        pairs.append({
-            "image_id":    stem,
-            # Job-scoped URL paths — served by the /jobs static mount
-            "overlay_url": f"/jobs/{job_id}/outputs/heatmaps/overlays/{fname}",
-            "heatmap_url": f"/jobs/{job_id}/outputs/heatmaps/heatmap_images/{heatmap_fname}",
-        })
+            if not os.path.exists(heatmap_full):
+                continue
 
-        if len(pairs) == n:
-            break
+            # Compute URL path relative component
+            overlay_relpath = os.path.relpath(os.path.join(overlay_dir, fname), workspace_dir)
+            heatmap_relpath = os.path.relpath(heatmap_full, workspace_dir)
 
-    return pairs
+            pairs.append({
+                "image_id": stem,
+                "overlay_url": f"/jobs/{job_id}/{overlay_relpath.replace(os.sep, '/')}",
+                "heatmap_url": f"/jobs/{job_id}/{heatmap_relpath.replace(os.sep, '/')}",
+            })
+
+            if len(pairs) == n:
+                break
+
+        return pairs
+
+    else:
+        # SHAP / RISE — only heatmap images
+        heatmap_dir = os.path.join(heatmap_base, "heatmap_images")
+
+        if not os.path.exists(heatmap_dir):
+            return []
+
+        pairs = []
+        for fname in sorted(os.listdir(heatmap_dir)):
+            if not fname.endswith("_heatmap.jpg"):
+                continue
+
+            stem = fname.replace("_heatmap.jpg", "")
+
+            heatmap_relpath = os.path.relpath(os.path.join(heatmap_dir, fname), workspace_dir)
+
+            pairs.append({
+                "image_id": stem,
+                "heatmap_url": f"/jobs/{job_id}/{heatmap_relpath.replace(os.sep, '/')}",
+            })
+
+            if len(pairs) == n:
+                break
+
+        return pairs
 
 
 # ---------------------------------------------------------
@@ -154,6 +190,31 @@ def load_metrics(
     if not os.path.exists(metrics_file):
         return {}
     with open(metrics_file, "r") as f:
+        return json.load(f)
+
+
+# ---------------------------------------------------------
+# 4.5 XAI METRICS LOADER
+# ---------------------------------------------------------
+
+def load_xai_metrics(
+    workspace_dir: str,
+    model_name: str,
+    dataset_name: str,
+    explainer: str,
+) -> dict:
+    """
+    Reads the XAI evaluation metrics JSON (faithfulness + localisation).
+    Returns an empty dict if not available.
+    """
+    xai_file = os.path.join(
+        workspace_dir,
+        "outputs", "reports", "xai_reports",
+        f"{model_name.lower()}_{dataset_name.lower()}_{explainer.lower()}_xai_metrics.json"
+    )
+    if not os.path.exists(xai_file):
+        return {}
+    with open(xai_file, "r") as f:
         return json.load(f)
 
 
@@ -189,18 +250,27 @@ def run_blackbox_build(
     with safe_workspace(workspace_dir):
         pipeline_runner = Runner()
 
-        # Bypass CLI prompts by injecting values directly
+        # Inject values directly (bypass CLI prompts)
         pipeline_runner.dataset_name       = dataset_name
         pipeline_runner.model_name         = model_name
         pipeline_runner.similarity_measure = similarity
-        pipeline_runner.explain_model      = explainer
+        pipeline_runner.explain_method     = explainer
+
+        # P1-B FIX: Explicitly set dataset_path as a plain relative path
+        # ("data/<dataset>") so runner.py's fallback does NOT fire.
+        # After safe_workspace() calls os.chdir(workspace_dir), the job
+        # workspace contains a "data" symlink → shared dataset directory.
+        # Setting this here prevents DatasetLoader from prepending BASE_DATA_DIR
+        # (from DATA_DIR env var), which would produce data/data/<dataset>.
+        pipeline_runner.dataset_path = os.path.join("data", dataset_name.lower())
 
         # THE HEAVY WORK — may take 10–30 minutes
         pipeline_runner.run()
 
     # Harvest outputs after CWD is restored to /app
-    metrics = load_metrics(workspace_dir, model_name, dataset_name, similarity)
-    images  = harvest_results(workspace_dir, job_id=job_id, n=5)
+    metrics     = load_metrics(workspace_dir, model_name, dataset_name, similarity)
+    xai_metrics = load_xai_metrics(workspace_dir, model_name, dataset_name, explainer)
+    images      = harvest_results(workspace_dir, job_id=job_id, explainer=explainer, n=5)
 
     print(
         f"[Adapter] Build completed — images_harvested={len(images)}"
@@ -212,6 +282,7 @@ def run_blackbox_build(
         "similarity":   similarity,
         "explainer":    explainer,
         "metrics":      metrics,
+        "xai_metrics":  xai_metrics,
         "images":       images,
     }
 
