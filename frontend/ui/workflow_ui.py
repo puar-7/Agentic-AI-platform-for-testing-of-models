@@ -1,10 +1,14 @@
 import streamlit as st
-from ui.shared import post_json, API_BASE
+from ui.shared import post_json, get_json, API_BASE, _auth_headers
 import requests as _requests
 from typing import Optional
 
-# Port 8000 serves static files — image URLs from the adapter are
-# relative paths that need this prefix to be renderable in the browser
+
+# ------------------------------------------------------------------
+# Image fetching — static files (/jobs/..., /outputs/...)
+# These are served by StaticFiles middleware, no auth needed.
+# ------------------------------------------------------------------
+
 def _abs_url(relative_url: str) -> str:
     return f"{API_BASE}{relative_url}"
 
@@ -20,17 +24,19 @@ def _fetch_image(url: str):
         return None
 
 
+# ------------------------------------------------------------------
+# Report fetching — /report/{id} requires auth
+# ------------------------------------------------------------------
+
 def _fetch_report_bytes(report_id: str) -> Optional[bytes]:
     """
-    Fetch the generated .docx report from the backend.
+    Fetch the generated .docx report from GET /report/{report_id}.
 
+    Uses get_json() so the Authorization header is included automatically.
     Returns raw bytes on success, None on any failure.
-    Called once per render when a report is available — the file is
-    typically < 5 MB so the latency is acceptable.
     """
     try:
-        url  = f"{API_BASE}/report/{report_id}"
-        resp = _requests.get(url, timeout=15)
+        resp = get_json(f"/report/{report_id}")
         if resp.ok:
             return resp.content
         return None
@@ -38,15 +44,69 @@ def _fetch_report_bytes(report_id: str) -> Optional[bytes]:
         return None
 
 
+# ------------------------------------------------------------------
+# Workflow history sidebar
+# ------------------------------------------------------------------
+
+def _render_history_sidebar() -> None:
+    """
+    Renders a compact past-runs panel in the sidebar.
+    Calls GET /workflow/history (limit 15) and shows timestamp,
+    dataset/model, and status for each run.
+    """
+    with st.sidebar:
+        st.markdown("#### Past Workflow Runs")
+
+        try:
+            resp = get_json("/workflow/history", params={"limit": 15})
+            if resp is None or not resp.ok:
+                st.caption("Could not load history.")
+                return
+
+            runs = resp.json()
+            if not runs:
+                st.caption("No past runs yet.")
+                return
+
+            for run in runs:
+                ts     = run.get("execution_timestamp", "")
+                ts_fmt = ts[:16].replace("T", " ") if ts else "—"
+                status = run.get("status", "unknown")
+                ds     = run.get("dataset_name") or "?"
+                mdl    = run.get("model_name")   or "?"
+                mode   = run.get("execution_mode") or "?"
+                icon   = "✅" if status == "success" else "❌"
+
+                st.markdown(
+                    f"<div style='font-size:0.78rem; padding:3px 0; "
+                    f"border-bottom:1px solid #2D3F5555;'>"
+                    f"{icon} <b>{ts_fmt}</b><br>"
+                    f"<span style='color:#7A9BB5;'>{ds} / {mdl} — {mode}</span>"
+                    f"</div>",
+                    unsafe_allow_html=True,
+                )
+
+        except Exception as e:
+            st.caption(f"History unavailable: {e}")
+
+
+# ------------------------------------------------------------------
+# Main workflow UI
+# ------------------------------------------------------------------
+
 def render_workflow_ui():
     # ------------------------------------------------------------------
-    # Persist the last successful result in session state so it survives
-    # any rerun that isn't triggered by the Run button — most importantly,
-    # the theme toggle rerun.  Only a new successful run overwrites it.
+    # Persist last successful result across reruns (e.g. theme toggle)
     # ------------------------------------------------------------------
     if "last_workflow_result" not in st.session_state:
         st.session_state.last_workflow_result = None
 
+    # Render history in the sidebar
+    _render_history_sidebar()
+
+    # ------------------------------------------------------------------
+    # Main content
+    # ------------------------------------------------------------------
     st.subheader("⚙️ Workflow Mode")
 
     st.markdown(
@@ -90,12 +150,6 @@ def render_workflow_ui():
 
     # ------------------------------------------------------------------
     # Handle button click
-    #
-    # Errors (bad input, network failure, pipeline error) are shown
-    # transiently via st.error / st.warning and do NOT overwrite the
-    # stored result, so a previous successful result stays visible.
-    #
-    # Only a new successful response overwrites last_workflow_result.
     # ------------------------------------------------------------------
     if run_clicked:
         if not workflow_input_text.strip():
@@ -106,14 +160,17 @@ def render_workflow_ui():
                 "Please keep this tab open."
             ):
                 try:
-                    resp = post_json("/workflow", {"config_text": workflow_input_text})
+                    resp = post_json("/workflow/", {"config_text": workflow_input_text})
                 except Exception as e:
                     st.error("Failed to reach backend.")
                     st.code(str(e))
                     resp = None
 
             if resp is not None:
-                if not resp.ok:
+                if resp.status_code == 401:
+                    st.session_state.pop("auth_token", None)
+                    st.error("Session expired. Please refresh the page.")
+                elif not resp.ok:
                     st.write("**Status Code:**", resp.status_code)
                     st.write("**Content-Type:**", resp.headers.get("Content-Type", "unknown"))
                     st.code(resp.text[:2000], language="html")
@@ -122,34 +179,25 @@ def render_workflow_ui():
                     if result.get("error"):
                         st.error(result["error"])
                     else:
-                        # Store on success — this is the only place we write
                         st.session_state.last_workflow_result = result
+                        # Refresh history sidebar on success
+                        st.session_state.pop("workflow_history_cache", None)
 
     # ------------------------------------------------------------------
-    # Render last successful result
-    #
-    # This block runs on EVERY script execution — including reruns from
-    # theme toggle — so results are always visible as long as session
-    # state holds them.
+    # Render last successful result (survives reruns)
     # ------------------------------------------------------------------
     if st.session_state.last_workflow_result is not None:
         _render_workflow_result(st.session_state.last_workflow_result)
 
 
 # ------------------------------------------------------------------
-# Result renderer — separated so the render path is clearly distinct
-# from the fetch path above.
+# Result renderer
 # ------------------------------------------------------------------
 
 def _render_workflow_result(result: dict) -> None:
-    """
-    Pure display function.  Renders a completed workflow result dict.
-    Called from render_workflow_ui() reading session state, so it works
-    identically on a fresh run and on any subsequent rerun.
-    """
     st.success("Workflow completed successfully.")
 
-    # ── Download button (shown before detail sections for prominence) ──
+    # ── Download button ───────────────────────────────────────────────
     if result.get("report_available") and result.get("report_id"):
         report_id    = result["report_id"]
         report_bytes = _fetch_report_bytes(report_id)
@@ -193,6 +241,21 @@ def _render_workflow_result(result: dict) -> None:
             else:
                 _render_bb_success(bb_raw)
 
+    # ── Plugin result ─────────────────────────────────────────────────
+    if result.get("plugin_result"):
+        pl        = result["plugin_result"]
+        pl_raw    = pl.get("raw_output") or {}
+        pl_status = pl.get("status")
+        pl_name   = pl_raw.get("display_name", pl_raw.get("plugin_name", "Plugin"))
+
+        with st.expander(f"🔌 Plugin: {pl_name}", expanded=True):
+            if pl_status == "failure":
+                st.error(f"Plugin pipeline failed: {pl.get('summary', '')}")
+                if pl_raw.get("error"):
+                    st.code(pl_raw["error"])
+            else:
+                _render_bb_success(pl_raw)
+
     # ── LLM Report ───────────────────────────────────────────────────
     if result.get("report"):
         with st.expander("📝 Workflow Report", expanded=True):
@@ -204,17 +267,10 @@ def _render_workflow_result(result: dict) -> None:
 
 
 # ------------------------------------------------------------------
-# Black-box success renderer (unchanged from original)
+# Black-box / plugin success renderer
 # ------------------------------------------------------------------
 
 def _render_bb_success(bb_raw: dict) -> None:
-    """
-    Renders:
-        1. Build configuration summary
-        2. Retrieval metrics dashboard
-        3. LIME explanation image pairs (overlay + heatmap)
-    """
-
     # ---- Configuration summary ----
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Dataset",    bb_raw.get("dataset_name", "—"))
@@ -228,9 +284,6 @@ def _render_bb_success(bb_raw: dict) -> None:
     st.markdown("#### Retrieval Metrics")
 
     metrics_block = bb_raw.get("metrics", {})
-
-    # The metrics JSON has a nested "metrics" key from save_results()
-    # Handle both flat and nested formats defensively
     if "metrics" in metrics_block:
         metric_values = metrics_block["metrics"]
     else:
@@ -241,70 +294,82 @@ def _render_bb_success(bb_raw: dict) -> None:
     else:
         st.caption("No metrics available — evaluation may not have run.")
 
+    # ---- XAI Metrics ----
+    xai_metrics = bb_raw.get("xai_metrics", {})
+    if xai_metrics:
+        st.divider()
+        st.markdown("#### XAI Evaluation Metrics")
+        for category, data in xai_metrics.items():
+            if isinstance(data, dict) and "error" not in data:
+                st.markdown(f"**{category.title()}**")
+                cols = st.columns(min(len(data), 3))
+                for col, (k, v) in zip(cols, data.items()):
+                    col.metric(
+                        k.replace("_", " ").title(),
+                        f"{v:.4f}" if isinstance(v, float) else str(v),
+                    )
+            elif isinstance(data, dict) and "error" in data:
+                st.caption(f"{category}: {data['error']}")
+
     st.divider()
 
-    # ---- LIME explanation images ----
+    # ---- LIME / SHAP / RISE explanation images ----
     images = bb_raw.get("images", [])
 
-    st.markdown("#### LIME Explanation Samples")
+    explainer_name = bb_raw.get("explainer", "Explainability")
+    st.markdown(f"#### {explainer_name} Explanation Samples")
 
     if not images:
         st.caption(
             "No explanation images found. "
-            "This can happen if LIME did not complete before the build finished."
+            "This can happen if the explainer did not complete before the build finished."
         )
         return
 
     st.caption(
         f"Showing {len(images)} image(s). "
-        "Left: LIME overlay (highlighted regions). "
+        "Left: overlay (highlighted regions). "
         "Right: Importance heatmap (jet colormap — warm = high influence)."
     )
 
     for img in images:
         image_id    = img.get("image_id", "unknown")
-        overlay_url = _abs_url(img["overlay_url"])
-        heatmap_url = _abs_url(img["heatmap_url"])
+        overlay_url = _abs_url(img["overlay_url"]) if img.get("overlay_url") else None
+        heatmap_url = _abs_url(img["heatmap_url"]) if img.get("heatmap_url") else None
 
         st.markdown(f"**Image: `{image_id}`**")
-        left, right = st.columns(2)
 
-        with left:
-            data = _fetch_image(overlay_url)
-            if data:
-                st.image(data, caption="LIME Overlay", width=300)
-            else:
-                st.caption(f"⚠️ Could not load overlay — URL: `{overlay_url}`")
-
-        with right:
-            data = _fetch_image(heatmap_url)
-            if data:
-                st.image(data, caption="Importance Heatmap", width=300)
-            else:
-                st.caption(f"⚠️ Could not load heatmap — URL: `{heatmap_url}`")
+        if overlay_url and heatmap_url:
+            left, right = st.columns(2)
+            with left:
+                data = _fetch_image(overlay_url)
+                if data:
+                    st.image(data, caption="Overlay", width=300)
+                else:
+                    st.caption(f"⚠️ Could not load overlay — `{overlay_url}`")
+            with right:
+                data = _fetch_image(heatmap_url)
+                if data:
+                    st.image(data, caption="Importance Heatmap", width=300)
+                else:
+                    st.caption(f"⚠️ Could not load heatmap — `{heatmap_url}`")
+        else:
+            # SHAP / RISE — heatmap only (no overlay)
+            if heatmap_url:
+                data = _fetch_image(heatmap_url)
+                if data:
+                    st.image(data, caption="Importance Heatmap", width=300)
+                else:
+                    st.caption(f"⚠️ Could not load heatmap — `{heatmap_url}`")
 
         st.divider()
 
 
 # ------------------------------------------------------------------
-# Metrics dashboard helper (unchanged from original)
+# Metrics dashboard helper
 # ------------------------------------------------------------------
 
 def _render_metrics(metric_values: dict) -> None:
-    """
-    Renders retrieval metrics as st.metric tiles.
-
-    Known metric keys and their display labels:
-        top1_accuracy        → Top-1 Accuracy
-        top5_accuracy        → Top-5 Accuracy
-        mrr                  → Mean Reciprocal Rank
-        self_top1_accuracy   → Self Top-1 Accuracy (flat datasets)
-        avg_top2_score       → Avg Top-2 Score
-        avg_similarity_gap   → Avg Similarity Gap
-
-    Any unknown keys are rendered as a fallback table below the tiles.
-    """
-
     DISPLAY_LABELS = {
         "top1_accuracy":      ("Top-1 Accuracy",       True),
         "top5_accuracy":      ("Top-5 Accuracy",       True),
@@ -320,13 +385,11 @@ def _render_metrics(metric_values: dict) -> None:
     if known:
         keys   = list(known.keys())
         chunks = [keys[i:i+3] for i in range(0, len(keys), 3)]
-
         for chunk in chunks:
             cols = st.columns(len(chunk))
             for col, key in zip(cols, chunk):
                 label, is_accuracy = DISPLAY_LABELS[key]
                 value = known[key]
-
                 display_val = f"{value * 100:.2f}%" if is_accuracy else f"{value:.4f}"
                 col.metric(label=label, value=display_val)
 
