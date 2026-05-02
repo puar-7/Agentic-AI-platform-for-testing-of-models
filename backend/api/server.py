@@ -28,6 +28,7 @@ from backend.api.upload_routes    import router as upload_router
 from backend.api.clear_routes     import router as clear_router
 from backend.api.report_routes    import router as report_router
 from backend.api.plugin_routes    import router as plugin_router
+from backend.api.analysis_routes  import router as analysis_router
 
 # --- Auth / session / model routes ---
 from backend.api.auth_routes             import router as auth_router
@@ -41,6 +42,8 @@ from backend.db.plugin_store            import PluginStore
 from backend.db.user_store              import UserStore
 from backend.db.chat_store              import ChatStore
 from backend.db.document_metadata_store import DocumentMetadataStore
+from backend.db.analysis_store          import AnalysisStore
+from backend.db.analysis_run_store      import AnalysisRunStore
 
 # --- Service imports ---
 from backend.services.document_store           import DocumentStore
@@ -231,6 +234,26 @@ def startup_event():
 
     app.state.plugin_store = plugin_store
 
+    # Step 5b — Analysis module stores
+    app.state.analysis_store = None
+    app.state.analysis_run_store = None
+    if mongodb.db is not None:
+        try:
+            app.state.analysis_store = AnalysisStore(mongodb.db)
+            app.state.analysis_run_store = AnalysisRunStore(mongodb.db)
+            print("[AnalysisStore] Analysis registry and run stores initialised.")
+            
+            # Sync in-memory registry to MongoDB
+            from backend.analysis.registry import AnalysisModuleRegistry
+            for defn in AnalysisModuleRegistry.list_modules():
+                app.state.analysis_store.upsert(defn)
+        except Exception as exc:
+            print(
+                f"[AnalysisStore] WARNING: Could not initialise analysis stores: "
+                f"{type(exc).__name__}: {exc}. "
+                "Analysis features will be unavailable this session."
+            )
+
     # Step 6 — Document metadata store
     app.state.doc_metadata_store = None
     if mongodb.db is not None:
@@ -317,9 +340,10 @@ app.include_router(clear_router,                                 tags=["Document
 app.include_router(workflow_router,          prefix="/workflow",  tags=["Workflow"])
 app.include_router(workflow_history_router,  prefix="/workflow",  tags=["Workflow History"])
 
-# Reports + Plugins
+# Reports + Plugins + Analysis
 app.include_router(report_router,                                tags=["Reports"])
 app.include_router(plugin_router,                                tags=["Plugins"])
+app.include_router(analysis_router,          prefix="/analysis", tags=["Analysis"])
 
 
 @app.on_event("shutdown")
