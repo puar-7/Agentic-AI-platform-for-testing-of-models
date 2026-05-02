@@ -22,6 +22,10 @@ RUN apt-get update && \
         curl \
         libgl1 \
         libglib2.0-0 \
+        libgles2 \
+        libegl1 \
+        libsm6 \
+        libxext6 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
