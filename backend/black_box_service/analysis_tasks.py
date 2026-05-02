@@ -3,9 +3,9 @@ backend/black_box_service/analysis_tasks.py
 
 Celery task for executing analysis modules.
 
-Follows the same workspace isolation pattern as the black_box pipeline:
-Each task gets a dedicated jobs/{job_id}/ directory to guarantee
-thread safety when os.chdir() is used by underlying legacy code.
+Analysis jobs use their own isolated jobs/{job_id}/ directory, but unlike
+the legacy black-box pipeline they do not depend on os.chdir() or the
+shared data symlink helper from backend.black_box_service.tasks.
 """
 
 import os
@@ -19,12 +19,18 @@ core_dir    = os.path.abspath(os.path.join(current_dir, "..", "black_box_core"))
 if core_dir not in sys.path:
     sys.path.insert(0, core_dir)
 
+import backend.analysis  # triggers module registration
 from backend.celery_app import celery_app
 from backend.analysis.registry import AnalysisModuleRegistry
 from backend.services.analysis_report_builder import AnalysisReportBuilder
 
-# Need the same workspace setup helper as the main pipeline
-from backend.black_box_service.tasks import _setup_job_workspace
+JOBS_BASE_DIR = os.path.abspath("./backend/storage/shared_workspace/jobs")
+
+
+def _create_analysis_workspace(job_id: str) -> str:
+    workspace = os.path.join(JOBS_BASE_DIR, job_id)
+    os.makedirs(workspace, exist_ok=True)
+    return workspace
 
 @celery_app.task(
     bind=True,
@@ -63,8 +69,8 @@ def run_analysis_module(
     if not module:
         raise ValueError(f"Module '{module_name}' is not registered.")
 
-    # 2. Setup isolated workspace (creates jobs/{job_id}/ and data symlink)
-    workspace_dir = _setup_job_workspace(job_id)
+    # 2. Setup isolated workspace
+    workspace_dir = _create_analysis_workspace(job_id)
     print(f"[Task:{job_id}] Workspace: {workspace_dir}")
 
     # 3. Define progress callback for the module to use

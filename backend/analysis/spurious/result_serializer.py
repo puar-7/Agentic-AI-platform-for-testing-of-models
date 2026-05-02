@@ -33,8 +33,11 @@ def make_json_safe(obj):
     if isinstance(obj, (np.float32, np.float64, float)):
         return obj if not math.isnan(obj) and not math.isinf(obj) else None
         
-    if isinstance(obj, (np.int32, np.int64)):
+    if isinstance(obj, np.integer):
         return int(obj)
+
+    if isinstance(obj, tuple):
+        return [make_json_safe(v) for v in obj]
         
     if isinstance(obj, dict):
         return {str(k): make_json_safe(v) for k, v in obj.items()}

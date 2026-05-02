@@ -37,3 +37,6 @@ redis>=5.0.0
 # container if needed, but in Docker Compose it runs as a separate
 # service using the mher/flower image.
 flower>=2.0.0
+python-docx>=1.1.0
+transformers==4.57.3
+timm==1.0.24

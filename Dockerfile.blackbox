@@ -38,6 +38,7 @@ RUN pip install --no-cache-dir \
 
 # ── Application source ───────────────────────────────────────
 COPY backend/ ./backend/
+COPY spurious/ ./spurious/
 
 # ── PYTHONPATH — makes black_box_core importable ─────────────
 # The adapter.py also does a runtime sys.path hack, but setting
@@ -64,7 +65,7 @@ RUN mkdir -p backend/storage/shared_workspace/data \
              backend/storage/shared_workspace/faiss_indexes \
              backend/storage/shared_workspace/outputs \
              backend/storage/shared_workspace/metadata \
-             backend/storage/shared_workspace/storage/jobs
+             backend/storage/shared_workspace/jobs
 
 EXPOSE 8001
 

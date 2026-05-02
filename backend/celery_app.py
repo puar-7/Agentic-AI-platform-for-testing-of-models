@@ -24,7 +24,10 @@ celery_app = Celery(
     broker=REDIS_URL,
     backend=REDIS_URL,
     # Auto-discover task definitions so the worker finds them on startup.
-    include=["backend.black_box_service.tasks"],
+    include=[
+        "backend.black_box_service.tasks",
+        "backend.black_box_service.analysis_tasks",
+    ],
 )
 
 celery_app.conf.update(

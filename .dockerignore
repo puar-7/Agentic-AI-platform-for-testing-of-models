@@ -38,3 +38,10 @@ Thumbs.db
 tmp/
 
 offline_models/
+
+# .dockerignore
+backend/storage/
+__pycache__/
+*.pyc
+.git/
+.env

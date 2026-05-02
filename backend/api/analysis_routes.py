@@ -7,21 +7,18 @@ polling status, retrieving history, and downloading reports.
 """
 
 import os
-from typing import List, Any
+from typing import Any, List
 from fastapi import APIRouter, HTTPException, Request, Depends
 from fastapi.responses import FileResponse
-from pydantic import ValidationError
 
 from backend.api.auth_middleware import get_current_user
 from backend.schemas.analysis import (
     AnalysisModuleDefinition,
     AnalysisRunRequest,
     AnalysisRunStatus,
-    AnalysisReportMeta
 )
 from backend.analysis.registry import AnalysisModuleRegistry
 from backend.black_box_service.analysis_tasks import run_analysis_module
-from backend.services.analysis_report_builder import REPORTS_DIR
 
 router = APIRouter()
 

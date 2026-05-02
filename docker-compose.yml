@@ -68,6 +68,7 @@ services:
       - HF_TOKEN=${HUGGINGFACEHUB_API_TOKEN}
       - MONGODB_URI=mongodb://mongo:27017
       - MONGODB_DB=agentic_framework
+      - REDIS_URL=redis://redis:6379/0
       - BLACK_BOX_MCP_URL=http://blackbox:8001/mcp/sse
       - HF_HOME=/app/.cache/huggingface
       - SENTENCE_TRANSFORMERS_HOME=/app/.cache/huggingface

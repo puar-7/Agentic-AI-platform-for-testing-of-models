@@ -244,6 +244,7 @@ def startup_event():
             print("[AnalysisStore] Analysis registry and run stores initialised.")
             
             # Sync in-memory registry to MongoDB
+            import backend.analysis  # noqa: F401
             from backend.analysis.registry import AnalysisModuleRegistry
             for defn in AnalysisModuleRegistry.list_modules():
                 app.state.analysis_store.upsert(defn)
