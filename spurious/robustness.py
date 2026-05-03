@@ -120,7 +120,10 @@ class StabilityEvaluator:
             for k,v in region_masks.items()
         }
         # baseline attribution
-        self.A0 = normalize(self.explainer.explain(to_numpy_img(self.x))).to(self.x.device)
+        _a0 = self.explainer.explain(to_numpy_img(self.x))
+        if not isinstance(_a0, torch.Tensor):
+            _a0 = torch.from_numpy(_a0).float()
+        self.A0 = normalize(_a0).to(self.x.device)
 
     # -------------------------
     def get_perturbations(self):
@@ -137,7 +140,10 @@ class StabilityEvaluator:
         for pf in self.get_perturbations():
             x_pert = pf(self.x)
             x_pert_np = to_numpy_img(x_pert)
-            A1 = normalize(self.explainer.explain(x_pert_np)).to(self.x.device)
+            _a1 = self.explainer.explain(x_pert_np)
+            if not isinstance(_a1, torch.Tensor):
+                _a1 = torch.from_numpy(_a1).float()
+            A1 = normalize(_a1).to(self.x.device)
 
             # Main: Spearman
             sp = spearman_corr_torch(self.A0.flatten(), A1.flatten())

@@ -684,22 +684,43 @@ class SpuriousCorrelationModule(AnalysisModule):
         return os.path.abspath(os.path.join(shared_workspace_dir, path))
 
     def _resolve_pairs_csv_path(
-        self,
-        config: Dict[str, Any],
-        dataset_path: str,
-        workspace_dir: str,
-        progress_callback: Optional[ProgressCallback],
-        generate_pairs_from_directory,
-    ) -> str:
+    self,
+    config: Dict[str, Any],
+    dataset_path: str,
+    workspace_dir: str,
+    progress_callback: Optional[ProgressCallback],
+    generate_pairs_from_directory,
+) -> str:
         pairs_csv_path = config.get("pairs_csv_path")
         if pairs_csv_path:
-            resolved_pairs_csv = self._resolve_shared_workspace_path(pairs_csv_path)
-            if os.path.isfile(resolved_pairs_csv):
-                return resolved_pairs_csv
+            # Search order: absolute → shared_workspace → spurious_dir → repo_root
+            if os.path.isabs(pairs_csv_path):
+                candidates = [pairs_csv_path]
+            else:
+                candidates = [
+                    os.path.abspath(os.path.join(shared_workspace_dir, pairs_csv_path)),
+                    os.path.abspath(os.path.join(spurious_dir,          pairs_csv_path)),
+                    os.path.abspath(os.path.join(repo_root,             pairs_csv_path)),
+                ]
 
+            for candidate in candidates:
+                if os.path.isfile(candidate):
+                    print(f"[SpuriousModule] Using pairs CSV: {candidate}")
+                    return candidate
+
+            checked = "\n  ".join(candidates)
+            raise FileNotFoundError(
+                f"pairs_csv_path='{pairs_csv_path}' not found. Checked:\n  {checked}\n"
+                "Options:\n"
+                "  1. Copy the file to backend/storage/shared_workspace/ on the host\n"
+                "  2. Pass the absolute container path, e.g. '/app/spurious/celeba_balanced_pairs.csv'"
+            )
+
+        # No pairs_csv_path supplied → auto-generate
         if progress_callback:
-            progress_callback("Generating image pairs")
+            progress_callback("No pairs_csv_path supplied — generating pairs from dataset directory")
 
+        print(f"[SpuriousModule] Auto-generating pairs from {dataset_path}")
         generated_pairs_path = os.path.join(workspace_dir, "generated_pairs.csv")
         generate_pairs_from_directory(
             dataset_path,

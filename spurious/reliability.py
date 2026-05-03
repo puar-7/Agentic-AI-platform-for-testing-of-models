@@ -50,7 +50,10 @@ class ReliabilityEvaluator:
         self.explainer = explainer
         self.x = image
         self.regions = region_masks
-        self.A0 = normalize(self.explainer.explain(image))
+        _a0 = self.explainer.explain(image)
+        if not isinstance(_a0, torch.Tensor):
+            _a0 = torch.from_numpy(_a0).float()
+        self.A0 = normalize(_a0)
 
     # -------------------------
     # region metrics

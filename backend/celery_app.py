@@ -32,6 +32,13 @@ celery_app = Celery(
 
 celery_app.conf.update(
     # ------------------------------------------------------------------
+    # Broker Transport Options
+    # ------------------------------------------------------------------
+    # Extend Redis visibility timeout to 24 hours to prevent tasks that take 
+    # longer than 1 hour from being duplicated and retried by another worker.
+    broker_transport_options={'visibility_timeout': 86400},
+
+    # ------------------------------------------------------------------
     # Result storage
     # ------------------------------------------------------------------
     # Keep results in Redis for 24 hours.
@@ -77,10 +84,10 @@ celery_app.conf.update(
     # ------------------------------------------------------------------
     # Time limits
     # ------------------------------------------------------------------
-    # Hard kill after 2 hours — prevents zombie tasks if pipeline hangs.
-    task_time_limit=7200,
-    # Soft warning at 90 minutes — raises SoftTimeLimitExceeded inside task.
-    task_soft_time_limit=5400,
+    # Hard kill after 24 hours — prevents zombie tasks if pipeline hangs.
+    task_time_limit=86400,
+    # Soft warning at 24 hours — raises SoftTimeLimitExceeded inside task.
+    task_soft_time_limit=86400,
 
     # ------------------------------------------------------------------
     # Task tracking

@@ -117,6 +117,6 @@ class SimilarityWrapper:
         # Output formatting
         # ------------------------------------------------------
         if batch_size == 1:
-            return float(scores)
+            return np.atleast_1d(scores)
 
         return scores

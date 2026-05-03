@@ -99,7 +99,7 @@ class RiseSimilarityExplainer:
         self,
         image_path,
         target_embedding,
-        num_masks=500,
+        num_samples=500,
         mask_prob=0.5,
         batch_size=32
     ):
@@ -128,7 +128,7 @@ class RiseSimilarityExplainer:
         # ------------------------------------------------------
         # GENERATE MASKS
         # ------------------------------------------------------
-        masks = self._generate_masks(h, w, N=num_masks, p=mask_prob)
+        masks = self._generate_masks(h, w, N=num_samples, p=mask_prob)
 
         # ------------------------------------------------------
         # BUILD WRAPPER
@@ -146,7 +146,7 @@ class RiseSimilarityExplainer:
         # ------------------------------------------------------
         scores_list = []
 
-        for i in range(0, num_masks, batch_size):
+        for i in range(0, num_samples, batch_size):
 
             batch_masks = masks[i:i + batch_size]
 
@@ -165,7 +165,7 @@ class RiseSimilarityExplainer:
         # ------------------------------------------------------
         importance_map = np.sum(masks * scores, axis=0)
 
-        importance_map = importance_map / (num_masks * mask_prob)
+        importance_map = importance_map / (num_samples * mask_prob)
 
         # ------------------------------------------------------
         # NORMALIZE [0,1]
@@ -210,7 +210,7 @@ class RiseSimilarityExplainer:
         embeddings,
         index,
         max_images=100,
-        num_masks=500
+        num_samples=500
     ):
 
         total_images = min(len(image_paths), max_images)
@@ -260,7 +260,7 @@ class RiseSimilarityExplainer:
             self.explain_image(
                 image_path=image_path,
                 target_embedding=target_embedding,
-                num_masks=num_masks
+                num_samples=num_samples
             )
 
         print("All RISE outputs saved successfully.")
