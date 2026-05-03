@@ -3,6 +3,7 @@ from pathlib import Path
 
 from ui.chat_ui import render_chat_ui
 from ui.workflow_ui import render_workflow_ui
+from ui.analysis_ui import render_analysis_ui # New import for analysis UI
 from ui.theme import init_theme, inject_theme_css, render_theme_toggle
 
 
@@ -33,7 +34,7 @@ with st.sidebar:
     st.markdown("### Navigation")
     st.radio(
         "Select Mode",
-        options=["chat", "workflow"],
+        options=["chat", "workflow","analysis"], # Added "analysis" mode
         key="mode",
         label_visibility="collapsed"
     )
@@ -47,5 +48,7 @@ with st.sidebar:
 # -----------------------------
 if st.session_state.mode == "chat":
     render_chat_ui()
-else:
+elif st.session_state.mode == "workflow":
     render_workflow_ui()
+else:
+    render_analysis_ui()
