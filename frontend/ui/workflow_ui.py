@@ -75,17 +75,19 @@ def _render_history_sidebar() -> None:
                 ds     = run.get("dataset_name") or "?"
                 mdl    = run.get("model_name")   or "?"
                 mode   = run.get("execution_mode") or "?"
-                icon   = "✅" if status == "success" else "❌"
-
+                badge  = (
+                    "<span style='color:#2ecc71;font-weight:600;'>● OK</span>"
+                    if status == "success"
+                    else "<span style='color:#e74c3c;font-weight:600;'>● Fail</span>"
+                )
                 st.markdown(
-                    f"<div style='font-size:0.78rem; padding:3px 0; "
+                    f"<div style='font-size:0.78rem; padding:4px 0; "
                     f"border-bottom:1px solid #2D3F5555;'>"
-                    f"{icon} <b>{ts_fmt}</b><br>"
-                    f"<span style='color:#7A9BB5;'>{ds} / {mdl} — {mode}</span>"
+                    f"{badge} &nbsp;<b>{ts_fmt}</b><br>"
+                    f"<span style='color:#7A9BB5;'>{ds} / {mdl} &mdash; {mode}</span>"
                     f"</div>",
                     unsafe_allow_html=True,
                 )
-
         except Exception as e:
             st.caption(f"History unavailable: {e}")
 

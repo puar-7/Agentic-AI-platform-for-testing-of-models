@@ -74,9 +74,15 @@ async def run_workflow(
         if result.get("error") is None:
             serializable_result = make_json_safe(result)
             run_id = str(uuid.uuid4())
+            workflow_input_data = result.get("workflow_input")
+            parsed_input = None
+            if isinstance(workflow_input_data, dict):
+                parsed_input = workflow_input_data
+            elif hasattr(workflow_input_data, "dict"):
+                parsed_input = workflow_input_data.dict()
             snapshot = build_execution_snapshot(
                 raw_input_text=request.config_text,
-                parsed_input=result.get("parsed_input"),
+                parsed_input=parsed_input,
                 final_state=serializable_result,
                 execution_timestamp=datetime.now(timezone.utc).isoformat(),
                 user_id=user["user_id"],

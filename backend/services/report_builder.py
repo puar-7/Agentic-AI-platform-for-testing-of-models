@@ -483,6 +483,7 @@ class ReportBuilder:
     ) -> None:
         explainer_key  = config.get("explainer", "LIME")
         explainer_full = EXPLAINER_DISPLAY.get(explainer_key, explainer_key)
+        explainer_short = explainer_key.upper()
 
         doc.add_heading("3. Explainability Visualisations", level=1)
 
@@ -497,15 +498,22 @@ class ReportBuilder:
 
         p = doc.add_paragraph(
             f"The following samples were produced by {explainer_full}. "
-            "Each row shows the overlay image alongside the importance heatmap "
+            "Each row shows the importance heatmap "
             "(jet colourmap: warm = high contribution, cool = low contribution)."
         )
         p.paragraph_format.space_after = Pt(10)
 
         for img in images:
             image_id   = img.get("image_id", "unknown")
-            overlay_fs = self._url_to_fs_path(img.get("overlay_url", ""))
+            overlay_url = img.get("overlay_url", "")
             heatmap_fs = self._url_to_fs_path(img.get("heatmap_url", ""))
+
+            # Build pairs dynamically — only include overlay if the URL exists
+            pairs = []
+            if overlay_url:
+                overlay_fs = self._url_to_fs_path(overlay_url)
+                pairs.append((overlay_fs, f"{explainer_short} Overlay"))
+            pairs.append((heatmap_fs, "Importance Heatmap"))
 
             lp   = doc.add_paragraph()
             lrun = lp.add_run(f"Sample:  {image_id}")
@@ -514,13 +522,8 @@ class ReportBuilder:
             lp.paragraph_format.space_before = Pt(6)
             lp.paragraph_format.space_after  = Pt(2)
 
-            img_tbl = doc.add_table(rows=2, cols=2)
+            img_tbl = doc.add_table(rows=2, cols=len(pairs))
             img_tbl.style = "Table Grid"
-
-            pairs = [
-                (overlay_fs, "LIME Overlay"),
-                (heatmap_fs, "Importance Heatmap"),
-            ]
 
             for col_i, (fs_path, col_label) in enumerate(pairs):
                 img_cell = img_tbl.cell(0, col_i)
@@ -551,7 +554,6 @@ class ReportBuilder:
             sp.paragraph_format.space_after = Pt(4)
 
         doc.add_page_break()
-
     # ----------------------------------------------------------
     # Page 5 — LLM Analytical Assessment
     # ----------------------------------------------------------
