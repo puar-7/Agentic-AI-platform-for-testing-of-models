@@ -9,6 +9,15 @@ from typing import Optional, Dict, Any
 # Helpers
 # ------------------------------------------------------------------
 
+def _fetch_image(url: str):
+    try:
+        resp = _requests.get(f"{API_BASE}{url}", timeout=10)
+        if resp.ok:
+            return resp.content
+    except Exception:
+        pass
+    return None
+
 def _fetch_modules():
     try:
         resp = get_json("/analysis/modules")
@@ -240,14 +249,16 @@ def _render_result(data: Dict) -> None:
                 images = group.get("images", [])
                 cols = st.columns(min(len(images), 2))
                 for col, img_item in zip(cols, images):
-                    path = img_item.get("path", "")
+                    url = img_item.get("url", "")
                     caption = img_item.get("caption", "")
-                    if path:
-                        try:
-                            with open(path, "rb") as f:
-                                col.image(f.read(), caption=caption, width=300)
-                        except Exception:
-                            col.caption(f"[Image not found: {caption}]")
+                    if url:
+                        data = _fetch_image(url)
+                        if data:
+                            col.image(data, caption=caption, width=300)
+                        else:
+                            col.caption(f"[Could not load: {caption}]")
+                    else:
+                        col.caption(f"[No URL: {caption}]")
 
 
 # ------------------------------------------------------------------

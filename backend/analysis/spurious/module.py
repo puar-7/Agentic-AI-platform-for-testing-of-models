@@ -156,6 +156,7 @@ class SpuriousCorrelationModule(AnalysisModule):
         progress_callback: Optional[ProgressCallback] = None,
     ) -> Dict[str, Any]:
         self._ensure_spurious_on_path()
+        job_id = os.path.basename(workspace_dir)
 
         import cv2
         import pandas as pd
@@ -330,11 +331,13 @@ class SpuriousCorrelationModule(AnalysisModule):
                         ReliabilityEvaluator=ReliabilityEvaluator,
                         CounterfactualSensitivityEvaluator=CounterfactualSensitivityEvaluator,
                     )
-                    metrics["cosine_similarity"] = cosine_similarity
+                    # Replace with (URL paths — correct):
+                    overlay_rel = os.path.relpath(overlay_path, workspace_dir).replace(os.sep, "/")
+                    cf_dir_path = os.path.join(counterfactual_dir, tag)
                     metrics["artifacts"] = {
-                        "overlay_path": overlay_path,
-                        "counterfactual_dir": os.path.join(counterfactual_dir, tag),
-                    }
+                            "overlay_url": f"/jobs/{job_id}/{overlay_rel}",
+                            "counterfactual_dir": cf_dir_path,   # kept for report builder (server-side only)
+}
                     explainer_results[explainer_name] = metrics
 
                 pair_results["model_results"][model_name] = explainer_results
@@ -561,25 +564,41 @@ class SpuriousCorrelationModule(AnalysisModule):
                         )
 
                     artifacts = metrics.get("artifacts", {})
-                    overlay_path = artifacts.get("overlay_path")
+                    overlay_url = artifacts.get("overlay_url")
                     counterfactual_dir = artifacts.get("counterfactual_dir")
                     visual_group = {
                         "title": f"{pair.get('pair_id')} | {model_name} | {explainer_name}",
                         "images": [],
                     }
-                    if overlay_path:
-                        visual_group["images"].append(
-                            {"path": overlay_path, "caption": "Attribution Overlay"}
+                    if overlay_url:
+                        # Reconstruct absolute path from URL: /jobs/{job_id}/outputs/... 
+                        _jobs_base = os.path.abspath("backend/storage/shared_workspace/jobs")
+                        overlay_abs = os.path.join(
+                            _jobs_base, overlay_url[len("/jobs/"):]
                         )
+                        visual_group["images"].append({
+                            "url": overlay_url,
+                            "path": overlay_abs,               # absolute — for report builder
+                            "caption": "Attribution Overlay",
+                        })
+                    # Lines 577-586 — replace entirely:
                     if counterfactual_dir and os.path.isdir(counterfactual_dir):
+                        _jobs_base = os.path.abspath(
+                            "backend/storage/shared_workspace/jobs"
+                        )
                         for filename in sorted(os.listdir(counterfactual_dir)):
                             if filename.lower().endswith(".png"):
-                                visual_group["images"].append(
-                                    {
-                                        "path": os.path.join(counterfactual_dir, filename),
-                                        "caption": filename.replace(".png", "").replace("_", " "),
-                                    }
-                                )
+                                full_path = os.path.join(counterfactual_dir, filename)
+                                try:
+                                    rel = os.path.relpath(full_path, _jobs_base).replace(os.sep, "/")
+                                    cf_url = f"/jobs/{rel}"
+                                except ValueError:
+                                    cf_url = None
+                                visual_group["images"].append({
+                                    "url": cf_url,
+                                    "path": full_path,          # absolute — for report builder
+                                    "caption": filename.replace(".png", "").replace("_", " "),
+                                })
                                 break
                     if visual_group["images"]:
                         visualizations.append(visual_group)

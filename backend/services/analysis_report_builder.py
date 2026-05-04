@@ -24,7 +24,7 @@ from docx.shared import Inches, Pt, RGBColor
 
 logger = logging.getLogger(__name__)
 
-REPORTS_DIR = os.path.abspath("backend/storage/reports")
+REPORTS_DIR = os.path.abspath("backend/storage/shared_workspace/reports")
 
 # Colour palette (matching main report)
 _COL_HEADER = "2C3E50"

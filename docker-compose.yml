@@ -134,9 +134,16 @@ services:
       - REDIS_URL=redis://redis:6379/0
       # PYTHONPATH ensures backend.* imports resolve from /app
       - PYTHONPATH=/app
+      - LLM_PROVIDER=${LLM_PROVIDER}
+      - OLLAMA_BASE_URL=http://ollama:11434
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.2:3b}
+      - HUGGINGFACEHUB_API_TOKEN=${HUGGINGFACEHUB_API_TOKEN}
+      - SARVAM_API_KEY=${SARVAM_API_KEY}
+      - SARVAM_MODEL=${SARVAM_MODEL:-sarvam-m}
     volumes:
       - ./offline_models/torch:/app/.cache/torch
       - ./backend/storage/shared_workspace:/app/backend/storage/shared_workspace
+      - ./spurious/celeba_balanced_pairs.csv:/app/spurious/celeba_balanced_pairs.csv:ro 
     depends_on:
       redis:
         condition: service_healthy
