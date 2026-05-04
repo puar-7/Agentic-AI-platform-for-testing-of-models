@@ -18,6 +18,11 @@
 # Flower dashboard: http://localhost:5555
 #   Default credentials: admin / drdo2024
 #   Override via .env: FLOWER_USER, FLOWER_PASSWORD
+#
+# CSV Setup:
+#   Copy spurious/celeba_balanced_pairs.csv to:
+#     backend/storage/shared_workspace/celeba_balanced_pairs.csv
+#   Then enter "celeba_balanced_pairs.csv" in the UI Pairs CSV Path field.
 # =============================================================
 
 services:
@@ -77,6 +82,7 @@ services:
       - ./backend/storage/uploads:/app/backend/storage/uploads
       - ./backend/storage/index:/app/backend/storage/index
       - ./backend/storage/shared_workspace:/app/backend/storage/shared_workspace
+      - ./backend/storage/reports:/app/backend/storage/reports
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
@@ -100,6 +106,7 @@ services:
     volumes:
       - ./offline_models/torch:/app/.cache/torch
       - ./backend/storage/shared_workspace:/app/backend/storage/shared_workspace
+      - ./backend/storage/reports:/app/backend/storage/reports
     depends_on:
       redis:
         condition: service_healthy
@@ -129,35 +136,38 @@ services:
       --max-tasks-per-child=1
       -Q celery
     environment:
+      # PyTorch / ML
       - TORCH_HOME=/app/.cache/torch
       - PYTHONUNBUFFERED=1
-      - REDIS_URL=redis://redis:6379/0
-      # PYTHONPATH ensures backend.* imports resolve from /app
       - PYTHONPATH=/app
-      - LLM_PROVIDER=${LLM_PROVIDER}
-      - OLLAMA_BASE_URL=http://ollama:11434
+      # Celery
+      - REDIS_URL=redis://redis:6379/0
+      # LLM — all providers forwarded so get_llm() works inside the worker
+      - LLM_PROVIDER=${LLM_PROVIDER:-ollama}
+      - OLLAMA_BASE_URL=http://host.docker.internal:11434
       - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.2:3b}
       - HUGGINGFACEHUB_API_TOKEN=${HUGGINGFACEHUB_API_TOKEN}
+      - HF_TOKEN=${HUGGINGFACEHUB_API_TOKEN}
       - SARVAM_API_KEY=${SARVAM_API_KEY}
       - SARVAM_MODEL=${SARVAM_MODEL:-sarvam-m}
     volumes:
       - ./offline_models/torch:/app/.cache/torch
       - ./backend/storage/shared_workspace:/app/backend/storage/shared_workspace
-      - ./spurious/celeba_balanced_pairs.csv:/app/spurious/celeba_balanced_pairs.csv:ro 
+      # Shared reports dir — so report paths saved by worker are readable
+      # by the backend's /analysis/report/{job_id} download endpoint
+      - ./backend/storage/reports:/app/backend/storage/reports
+      # Spurious CSV — mount the whole spurious directory read-only so the
+      # worker can find celeba_balanced_pairs.csv and face_landmarker.task
+      - ./spurious:/app/spurious:ro
+    extra_hosts:
+      # Allows the worker to reach Ollama running on the host machine
+      - "host.docker.internal:host-gateway"
     depends_on:
       redis:
         condition: service_healthy
 
 
   # ── Flower (Celery Task Dashboard) ──────────────────────────
-  # KEY FIX: Use mher/flower with celery -A pointing at your app.
-  # The standalone `celery flower --broker=...` approach (no -A flag)
-  # only sees built-in tasks because it never imports your app.
-  #
-  # We use the blackbox image here (not mher/flower) so Flower can
-  # import backend.celery_app and see your registered tasks.
-  #
-  # Accessible at http://localhost:5555  (no url_prefix — simpler)
   flower:
     image: agenticai-blackbox:latest
     container_name: drdo-flower

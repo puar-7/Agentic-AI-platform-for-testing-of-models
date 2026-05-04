@@ -1,13 +1,20 @@
 """
 backend/analysis/spurious/module.py
 
-Adapter that exposes the legacy spurious pipeline through the generic
-analysis-module framework.
-
-This file is intentionally lightweight at import time so the FastAPI
-backend can register the module without needing the heavy spurious
-runtime dependencies installed. The actual spurious code is imported
-inside run().
+Changes from previous version:
+    1. JOBS_BASE_DIR constant added — needed to build /jobs/... URLs for
+       visualization images so the frontend can fetch them via HTTP.
+    2. _resolve_pairs_csv_path: raises FileNotFoundError instead of
+       silently falling through to auto-generation when a pairs_csv_path
+       is supplied but cannot be found. Prevents confusing "0 pairs
+       processed" results when a typo or missing mount causes the lookup
+       to fail.
+    3. run(): skip logging added at each silent-skip point, and a
+       `pairs_skipped` counter is tracked and returned in the results dict
+       so the UI can display it without requiring Celery log access.
+    4. _build_summary: image dicts now include both "path" (absolute
+       filesystem path, used by AnalysisReportBuilder) and "url" (HTTP
+       path served via the /jobs/ static mount, used by the Streamlit UI).
 """
 
 from __future__ import annotations
@@ -27,6 +34,8 @@ spurious_dir = os.path.join(repo_root, "spurious")
 shared_workspace_dir = os.path.abspath(
     os.path.join(repo_root, "backend", "storage", "shared_workspace")
 )
+# Fix 1: JOBS_BASE_DIR — used to build /jobs/{job_id}/... URLs for the frontend
+JOBS_BASE_DIR = os.path.join(shared_workspace_dir, "jobs")
 
 
 class SpuriousCorrelationModule(AnalysisModule):
@@ -80,7 +89,9 @@ class SpuriousCorrelationModule(AnalysisModule):
                         "description": (
                             "Optional path to a pairs CSV relative to "
                             "shared_workspace/, e.g. "
-                            "'data/celeba_balanced_pairs.csv'."
+                            "'data/celeba_balanced_pairs.csv'. "
+                            "Also resolved against the spurious/ directory "
+                            "inside the container."
                         ),
                     },
                     "models": {
@@ -125,7 +136,15 @@ class SpuriousCorrelationModule(AnalysisModule):
         if pairs_csv_path:
             resolved_pairs_csv = self._resolve_shared_workspace_path(pairs_csv_path)
             if not os.path.isfile(resolved_pairs_csv):
-                return False, f"Pairs CSV not found: {resolved_pairs_csv}"
+                # Also check spurious_dir — it may be mounted there
+                spurious_candidate = os.path.join(spurious_dir, pairs_csv_path)
+                if not os.path.isfile(spurious_candidate):
+                    return False, (
+                        f"Pairs CSV not found at '{resolved_pairs_csv}' "
+                        f"or '{spurious_candidate}'. "
+                        "Mount the file via docker-compose volume or copy it to "
+                        "backend/storage/shared_workspace/."
+                    )
 
         max_pairs = config.get("max_pairs", 50)
         if not isinstance(max_pairs, int) or max_pairs <= 0:
@@ -156,7 +175,6 @@ class SpuriousCorrelationModule(AnalysisModule):
         progress_callback: Optional[ProgressCallback] = None,
     ) -> Dict[str, Any]:
         self._ensure_spurious_on_path()
-        job_id = os.path.basename(workspace_dir)
 
         import cv2
         import pandas as pd
@@ -234,6 +252,8 @@ class SpuriousCorrelationModule(AnalysisModule):
             "pairs_csv_path": pairs_csv_path,
             "pairs_requested": max_pairs,
             "pairs_processed": 0,
+            # Fix 3: track skipped pairs so the UI can display them
+            "pairs_skipped": 0,
             "models": models,
             "explainers": explainers,
             "causal_regions": configured_causal_regions,
@@ -253,11 +273,25 @@ class SpuriousCorrelationModule(AnalysisModule):
             img_a_name = row.get("img_A")
             img_b_name = row.get("img_B")
             if not img_a_name or not img_b_name:
+                # Fix 3: log missing image names
+                print(
+                    f"[SpuriousModule] Pair {pair_label}: "
+                    f"img_A or img_B missing in CSV row, skipping."
+                )
+                results["pairs_skipped"] += 1
                 continue
 
             img_a_path = os.path.join(dataset_path, str(img_a_name))
             img_b_path = os.path.join(dataset_path, str(img_b_name))
             if not os.path.isfile(img_a_path) or not os.path.isfile(img_b_path):
+                # Fix 3: log missing files
+                print(
+                    f"[SpuriousModule] Pair {pair_label}: "
+                    f"image file not found "
+                    f"(A={img_a_path} exists={os.path.isfile(img_a_path)}, "
+                    f"B={img_b_path} exists={os.path.isfile(img_b_path)}), skipping."
+                )
+                results["pairs_skipped"] += 1
                 continue
 
             img_a, _ = load_image(img_a_path)
@@ -265,6 +299,12 @@ class SpuriousCorrelationModule(AnalysisModule):
 
             landmarks = extractor.get_landmarks(img_a)
             if landmarks is None:
+                # Fix 3: log failed landmark detection
+                print(
+                    f"[SpuriousModule] Pair {pair_label}: "
+                    f"no face detected in {img_a_name}, skipping."
+                )
+                results["pairs_skipped"] += 1
                 continue
 
             region_masks = extractor.extract_regions(img_a, landmarks)
@@ -275,6 +315,14 @@ class SpuriousCorrelationModule(AnalysisModule):
                 configured_spurious_regions=configured_spurious_regions,
             )
             if not causal_regions or not spurious_regions:
+                # Fix 3: log empty region resolution
+                print(
+                    f"[SpuriousModule] Pair {pair_label}: "
+                    f"region resolution returned empty list — "
+                    f"causal={causal_regions} spurious={spurious_regions} "
+                    f"available={list(region_masks.keys())}, skipping."
+                )
+                results["pairs_skipped"] += 1
                 continue
 
             pair_results: Dict[str, Any] = {
@@ -331,13 +379,11 @@ class SpuriousCorrelationModule(AnalysisModule):
                         ReliabilityEvaluator=ReliabilityEvaluator,
                         CounterfactualSensitivityEvaluator=CounterfactualSensitivityEvaluator,
                     )
-                    # Replace with (URL paths — correct):
-                    overlay_rel = os.path.relpath(overlay_path, workspace_dir).replace(os.sep, "/")
-                    cf_dir_path = os.path.join(counterfactual_dir, tag)
+                    metrics["cosine_similarity"] = cosine_similarity
                     metrics["artifacts"] = {
-                            "overlay_url": f"/jobs/{job_id}/{overlay_rel}",
-                            "counterfactual_dir": cf_dir_path,   # kept for report builder (server-side only)
-}
+                        "overlay_path": overlay_path,
+                        "counterfactual_dir": os.path.join(counterfactual_dir, tag),
+                    }
                     explainer_results[explainer_name] = metrics
 
                 pair_results["model_results"][model_name] = explainer_results
@@ -347,7 +393,7 @@ class SpuriousCorrelationModule(AnalysisModule):
                 results["pairs_processed"] += 1
 
         safe_results = make_json_safe(results)
-        safe_results["summary"] = self._build_summary(safe_results)
+        safe_results["summary"] = self._build_summary(safe_results, workspace_dir)
         return make_json_safe(safe_results)
 
     def get_report_data(self, results: Dict[str, Any]) -> Dict[str, Any]:
@@ -388,7 +434,9 @@ class SpuriousCorrelationModule(AnalysisModule):
         config_table = [
             ("Dataset Path", results.get("dataset_path", "N/A")),
             ("Pairs CSV", results.get("pairs_csv_path", "Generated")),
+            ("Pairs Requested", str(results.get("pairs_requested", 0))),
             ("Pairs Processed", str(results.get("pairs_processed", 0))),
+            ("Pairs Skipped", str(results.get("pairs_skipped", 0))),
             ("Models", ", ".join(results.get("models", [])) or "N/A"),
             ("Explainers", ", ".join(results.get("explainers", [])) or "N/A"),
             ("Causal Regions", ", ".join(results.get("causal_regions", [])) or "N/A"),
@@ -406,8 +454,9 @@ class SpuriousCorrelationModule(AnalysisModule):
                     "data": [
                         {"Metric": "Pairs Requested", "Value": str(results.get("pairs_requested", 0))},
                         {"Metric": "Pairs Processed", "Value": str(results.get("pairs_processed", 0))},
-                        {"Metric": "Models", "Value": ", ".join(results.get("models", [])) or "N/A"},
-                        {"Metric": "Explainers", "Value": ", ".join(results.get("explainers", [])) or "N/A"},
+                        {"Metric": "Pairs Skipped",   "Value": str(results.get("pairs_skipped", 0))},
+                        {"Metric": "Models",    "Value": ", ".join(results.get("models", [])) or "N/A"},
+                        {"Metric": "Explainers","Value": ", ".join(results.get("explainers", [])) or "N/A"},
                     ],
                 },
                 {
@@ -490,7 +539,21 @@ class SpuriousCorrelationModule(AnalysisModule):
             ),
         }
 
-    def _build_summary(self, results: Dict[str, Any]) -> Dict[str, Any]:
+    def _build_summary(
+        self,
+        results: Dict[str, Any],
+        workspace_dir: str,
+    ) -> Dict[str, Any]:
+        """
+        Fix 4: image dicts now include both:
+            "path"  — absolute filesystem path (for AnalysisReportBuilder)
+            "url"   — /jobs/{job_id}/... HTTP path (for Streamlit frontend)
+
+        workspace_dir is the per-job directory, e.g.:
+            .../shared_workspace/jobs/{job_id}
+        Its parent's parent is JOBS_BASE_DIR, so the URL prefix is
+        /jobs/{job_id}/...
+        """
         model_buckets: Dict[Tuple[str, str], Dict[str, List[float]]] = defaultdict(
             lambda: defaultdict(list)
         )
@@ -564,42 +627,35 @@ class SpuriousCorrelationModule(AnalysisModule):
                         )
 
                     artifacts = metrics.get("artifacts", {})
-                    overlay_url = artifacts.get("overlay_url")
-                    counterfactual_dir = artifacts.get("counterfactual_dir")
+                    overlay_path = artifacts.get("overlay_path")
+                    cf_dir = artifacts.get("counterfactual_dir")
                     visual_group = {
                         "title": f"{pair.get('pair_id')} | {model_name} | {explainer_name}",
                         "images": [],
                     }
-                    if overlay_url:
-                        # Reconstruct absolute path from URL: /jobs/{job_id}/outputs/... 
-                        _jobs_base = os.path.abspath("backend/storage/shared_workspace/jobs")
-                        overlay_abs = os.path.join(
-                            _jobs_base, overlay_url[len("/jobs/"):]
+                    if overlay_path and os.path.isfile(overlay_path):
+                        # Fix 4: build /jobs/... URL alongside the fs path
+                        rel = os.path.relpath(overlay_path, JOBS_BASE_DIR)
+                        visual_group["images"].append(
+                            {
+                                "path": overlay_path,
+                                "url": f"/jobs/{rel.replace(os.sep, '/')}",
+                                "caption": "Attribution Overlay",
+                            }
                         )
-                        visual_group["images"].append({
-                            "url": overlay_url,
-                            "path": overlay_abs,               # absolute — for report builder
-                            "caption": "Attribution Overlay",
-                        })
-                    # Lines 577-586 — replace entirely:
-                    if counterfactual_dir and os.path.isdir(counterfactual_dir):
-                        _jobs_base = os.path.abspath(
-                            "backend/storage/shared_workspace/jobs"
-                        )
-                        for filename in sorted(os.listdir(counterfactual_dir)):
+                    if cf_dir and os.path.isdir(cf_dir):
+                        for filename in sorted(os.listdir(cf_dir)):
                             if filename.lower().endswith(".png"):
-                                full_path = os.path.join(counterfactual_dir, filename)
-                                try:
-                                    rel = os.path.relpath(full_path, _jobs_base).replace(os.sep, "/")
-                                    cf_url = f"/jobs/{rel}"
-                                except ValueError:
-                                    cf_url = None
-                                visual_group["images"].append({
-                                    "url": cf_url,
-                                    "path": full_path,          # absolute — for report builder
-                                    "caption": filename.replace(".png", "").replace("_", " "),
-                                })
-                                break
+                                fs_path = os.path.join(cf_dir, filename)
+                                rel_cf = os.path.relpath(fs_path, JOBS_BASE_DIR)
+                                visual_group["images"].append(
+                                    {
+                                        "path": fs_path,
+                                        "url": f"/jobs/{rel_cf.replace(os.sep, '/')}",
+                                        "caption": filename.replace(".png", "").replace("_", " "),
+                                    }
+                                )
+                                break  # one counterfactual image per group is enough
                     if visual_group["images"]:
                         visualizations.append(visual_group)
 
@@ -667,7 +723,7 @@ class SpuriousCorrelationModule(AnalysisModule):
         )
 
         strongest_gap = strongest.get("Avg Counterfactual Gap", "N/A")
-        weakest_gap = weakest.get("Avg Counterfactual Gap", "N/A")
+        weakest_gap   = weakest.get("Avg Counterfactual Gap",   "N/A")
 
         return (
             "The strongest causal-over-spurious separation was observed for "
@@ -703,16 +759,16 @@ class SpuriousCorrelationModule(AnalysisModule):
         return os.path.abspath(os.path.join(shared_workspace_dir, path))
 
     def _resolve_pairs_csv_path(
-    self,
-    config: Dict[str, Any],
-    dataset_path: str,
-    workspace_dir: str,
-    progress_callback: Optional[ProgressCallback],
-    generate_pairs_from_directory,
-) -> str:
+        self,
+        config: Dict[str, Any],
+        dataset_path: str,
+        workspace_dir: str,
+        progress_callback: Optional[ProgressCallback],
+        generate_pairs_from_directory,
+    ) -> str:
         pairs_csv_path = config.get("pairs_csv_path")
         if pairs_csv_path:
-            # Search order: absolute → shared_workspace → spurious_dir → repo_root
+            # Fix 2: explicit candidate list; RAISE (not fall through) on miss
             if os.path.isabs(pairs_csv_path):
                 candidates = [pairs_csv_path]
             else:
@@ -727,17 +783,28 @@ class SpuriousCorrelationModule(AnalysisModule):
                     print(f"[SpuriousModule] Using pairs CSV: {candidate}")
                     return candidate
 
+            # No candidate found — raise a clear error instead of silently
+            # auto-generating. This makes misconfigured paths immediately
+            # visible rather than producing misleading "0 pairs processed"
+            # results.
             checked = "\n  ".join(candidates)
             raise FileNotFoundError(
                 f"pairs_csv_path='{pairs_csv_path}' not found. Checked:\n  {checked}\n"
                 "Options:\n"
                 "  1. Copy the file to backend/storage/shared_workspace/ on the host\n"
-                "  2. Pass the absolute container path, e.g. '/app/spurious/celeba_balanced_pairs.csv'"
+                "     and reference it as 'celeba_balanced_pairs.csv'.\n"
+                "  2. Mount via docker-compose volume:\n"
+                "       - ./spurious:/app/spurious:ro\n"
+                "     then enter 'celeba_balanced_pairs.csv' in the UI.\n"
+                "  3. Pass the absolute container path, e.g.\n"
+                "     '/app/spurious/celeba_balanced_pairs.csv'."
             )
 
-        # No pairs_csv_path supplied → auto-generate
+        # No pairs_csv_path supplied → auto-generate (intentional, not fallback)
         if progress_callback:
-            progress_callback("No pairs_csv_path supplied — generating pairs from dataset directory")
+            progress_callback(
+                "No pairs_csv_path supplied — auto-generating pairs from dataset directory"
+            )
 
         print(f"[SpuriousModule] Auto-generating pairs from {dataset_path}")
         generated_pairs_path = os.path.join(workspace_dir, "generated_pairs.csv")
@@ -753,9 +820,9 @@ class SpuriousCorrelationModule(AnalysisModule):
             return configured_path
 
         candidates = [
-            os.path.abspath(os.path.join(spurious_dir, configured_path)),
-            os.path.abspath(os.path.join(shared_workspace_dir, configured_path)),
-            os.path.abspath(os.path.join(repo_root, configured_path)),
+            os.path.abspath(os.path.join(spurious_dir,          configured_path)),
+            os.path.abspath(os.path.join(shared_workspace_dir,  configured_path)),
+            os.path.abspath(os.path.join(repo_root,             configured_path)),
         ]
         for candidate in candidates:
             if os.path.isfile(candidate):
