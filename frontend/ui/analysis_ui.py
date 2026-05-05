@@ -1,14 +1,17 @@
 """
 frontend/ui/analysis_ui.py
 
-Changes from previous version:
-    - _render_result: renamed inner `data` variable to `img_bytes` inside
-      the visualization loop to prevent shadowing the outer `data` parameter.
-      Previously the line `data = _fetch_image(url)` silently overwrote
-      `data` (the function argument), breaking `result = data.get("result")`
-      on any subsequent re-entry.
-    - Visualization image items: reads "url" key (HTTP) for display.
-      The module's _build_summary() must write both "url" and "path" keys.
+Changes:
+    - _render_history: View button now actually displays the run by fetching
+      its status and calling _render_result. Previously set viewing_job_id
+      but nothing read it.
+    - render_analysis_ui: reads viewing_job_id from session_state and renders
+      that run's result when a View button is clicked.
+    - _poll_until_done: job_id is stored in session_state BEFORE polling
+      begins, so even if Streamlit times out the user can re-check via the
+      history panel.
+    - Added "Check Status" button so users can resume polling after a timeout
+      without re-submitting the job.
 """
 
 import time
@@ -78,10 +81,6 @@ def _fetch_report_bytes(job_id: str) -> Optional[bytes]:
 # ------------------------------------------------------------------
 
 def _render_config_form(module_def: Dict) -> Dict[str, Any]:
-    """
-    Renders a dynamic form from the module's JSON Schema input_schema.
-    Returns the collected config dict.
-    """
     schema          = module_def.get("input_schema", {})
     properties      = schema.get("properties", {})
     required_fields = schema.get("required", [])
@@ -194,7 +193,10 @@ def _poll_until_done(job_id: str) -> Optional[Dict]:
 
         time.sleep(poll_interval)
 
-    status_placeholder.error("Timed out waiting for job to complete.")
+    status_placeholder.warning(
+        "⏱ Streamlit timed out waiting — your job is still running in the background. "
+        "Use the **Check Status** button below to resume."
+    )
     return None
 
 
@@ -203,12 +205,6 @@ def _poll_until_done(job_id: str) -> Optional[Dict]:
 # ------------------------------------------------------------------
 
 def _render_result(result_data: Dict) -> None:
-    """
-    Renders the completed analysis result.
-
-    Uses result_data (renamed from `data` to avoid shadowing by the
-    inner img_bytes variable in the visualizations loop).
-    """
     result = result_data.get("result") or {}
     job_id = result_data.get("job_id", "")
 
@@ -230,7 +226,6 @@ def _render_result(result_data: Dict) -> None:
     # ── Summary ───────────────────────────────────────────────────
     summary = result.get("summary", {})
     if not summary:
-        # Fallback: dump raw result so it's visible even if structure changed
         st.json(result)
         return
 
@@ -290,7 +285,6 @@ def _render_result(result_data: Dict) -> None:
                     url     = img_item.get("url", "")
                     caption = img_item.get("caption", "")
                     if url:
-                        # Use a distinct variable name — never shadow result_data
                         img_bytes = _fetch_image(url)
                         if img_bytes:
                             col.image(img_bytes, caption=caption, width=300)
@@ -325,9 +319,15 @@ def _render_history():
             f"{badge} <b>{ts}</b> &mdash; {module}</div>",
             unsafe_allow_html=True,
         )
+        # Only show View for completed runs
         if status == "SUCCESS" and job_id:
             if st.button("View", key=f"view_run_{job_id}"):
-                st.session_state.viewing_job_id = job_id
+                # Fetch the full result and store it so render_analysis_ui displays it
+                fetched = _fetch_status(job_id)
+                if fetched:
+                    st.session_state.analysis_result   = fetched
+                    st.session_state.analysis_job_id   = job_id
+                    st.session_state.viewing_job_id    = job_id
 
 
 # ------------------------------------------------------------------
@@ -335,10 +335,12 @@ def _render_history():
 # ------------------------------------------------------------------
 
 def render_analysis_ui():
-    if "analysis_job_id" not in st.session_state:
+    if "analysis_job_id"  not in st.session_state:
         st.session_state.analysis_job_id  = None
-    if "analysis_result" not in st.session_state:
+    if "analysis_result"  not in st.session_state:
         st.session_state.analysis_result  = None
+    if "viewing_job_id"   not in st.session_state:
+        st.session_state.viewing_job_id   = None
 
     # History sidebar
     with st.sidebar:
@@ -396,8 +398,10 @@ def render_analysis_ui():
             else:
                 job_data = resp.json()
                 job_id   = job_data.get("job_id")
+                # Store job_id BEFORE polling so it survives a timeout
                 st.session_state.analysis_job_id  = job_id
                 st.session_state.analysis_result  = None
+                st.session_state.viewing_job_id   = None
                 st.info(f"Job submitted. ID: `{job_id}`")
 
                 # Poll inline until done
@@ -405,7 +409,27 @@ def render_analysis_ui():
                 if final:
                     st.session_state.analysis_result = final
 
-    # Render last result (survives theme toggle / reruns)
-    if st.session_state.analysis_result:
+    # ── Check Status button — shown when we have a job but no result yet ──
+    # Lets users resume after a Streamlit timeout without re-submitting.
+    pending_job_id = st.session_state.analysis_job_id
+    has_result     = st.session_state.analysis_result is not None
+    if pending_job_id and not has_result:
+        st.info(f"Pending job: `{pending_job_id}`")
+        if st.button("🔄 Check Status"):
+            with st.spinner("Checking..."):
+                poll_data = _fetch_status(pending_job_id)
+            if poll_data:
+                status = poll_data.get("status", "?")
+                if status == "SUCCESS":
+                    st.session_state.analysis_result = poll_data
+                    st.rerun()
+                elif status == "FAILURE":
+                    st.error(f"Job failed: {poll_data.get('error', 'Unknown')}")
+                else:
+                    step = (poll_data.get("progress") or {}).get("step", "")
+                    st.info(f"Still running — status: {status}" + (f" | {step}" if step else ""))
+
+    # ── Render result (from new run, history View click, or Check Status) ──
+    if st.session_state.analysis_result is not None:
         st.divider()
         _render_result(st.session_state.analysis_result)
