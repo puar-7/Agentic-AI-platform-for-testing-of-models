@@ -1,0 +1,29 @@
+# =============================================================
+# Grafana Datasource Provisioning
+#
+# Auto-configures data sources on first boot so you don't have
+# to click through the UI manually.
+#
+# Two sources:
+#   1. Prometheus (metrics) — request rates, latency, container stats
+#   2. Loki (logs) — container logs from all services
+#
+# Both use Docker Compose service names for DNS resolution.
+# =============================================================
+
+apiVersion: 1
+
+datasources:
+
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: true
+
+  - name: Loki
+    type: loki
+    access: proxy
+    url: http://loki:3100
+    editable: true

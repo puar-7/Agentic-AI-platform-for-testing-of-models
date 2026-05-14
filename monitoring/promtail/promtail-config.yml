@@ -1,0 +1,52 @@
+# =============================================================
+# Promtail Configuration — Agentic AI Framework
+#
+# Collects logs from all Docker containers and ships them to Loki.
+#
+# How it works:
+#   1. Promtail reads Docker container log files from the host
+#      filesystem (mounted read-only into the Promtail container).
+#   2. It extracts the container name from the log file path using
+#      a relabel rule, making logs filterable by container in Grafana.
+#   3. Logs are pushed to Loki at http://loki:3100/loki/api/v1/push.
+#
+# Log query examples in Grafana:
+#   {container="drdo-backend"}             — all backend logs
+#   {container="drdo-celery-worker"}       — all worker logs
+#   {container="drdo-backend"} |= "ERROR"  — backend errors only
+#   {job="docker"}                         — all container logs
+# =============================================================
+
+server:
+  http_listen_port: 9080
+  grpc_listen_port: 0
+
+positions:
+  filename: /tmp/positions.yaml
+
+clients:
+  - url: http://loki:3100/loki/api/v1/push
+
+scrape_configs:
+
+  # ── Docker container logs ──────────────────────────────────
+  # Reads JSON log files written by Docker's default json-file
+  # logging driver. Each container's logs are at:
+  #   /var/lib/docker/containers/<container_id>/<container_id>-json.log
+  #
+  # The relabel_configs extract the container ID from the path,
+  # then use the Docker API (via the mounted docker.sock) to
+  # resolve the container name for human-readable labels.
+  - job_name: docker
+    static_configs:
+      - targets:
+          - localhost
+        labels:
+          job: docker
+          __path__: /var/lib/docker/containers/*/*-json.log
+
+    pipeline_stages:
+      # Docker json-file driver wraps each log line in JSON:
+      #   {"log":"actual message\n","stream":"stdout","time":"..."}
+      # This stage unwraps it.
+      - docker: {}

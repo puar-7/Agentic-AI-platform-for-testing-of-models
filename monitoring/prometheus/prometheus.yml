@@ -1,0 +1,55 @@
+# =============================================================
+# Prometheus Configuration — Agentic AI Framework
+#
+# Scrape targets:
+#   - Backend FastAPI   (drdo-backend:8000/metrics)
+#   - Blackbox FastAPI  (drdo-blackbox:8001/metrics)
+#   - cAdvisor          (cadvisor:8080/metrics)  — container stats
+#   - Prometheus itself (localhost:9090/metrics)  — self-monitoring
+#
+# All targets use Docker Compose service names for DNS resolution.
+# Scrape interval: 15s (Prometheus default, good balance of
+# granularity vs storage for a development/research system).
+# =============================================================
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+
+  # ── Prometheus self-monitoring ─────────────────────────────
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  # ── Backend FastAPI (port 8000) ────────────────────────────
+  # Metrics exposed by prometheus-fastapi-instrumentator:
+  #   http_requests_total, http_request_duration_seconds,
+  #   http_requests_in_progress
+  - job_name: "backend"
+    static_configs:
+      - targets: ["drdo-backend:8000"]
+        labels:
+          service: "backend"
+          component: "fastapi"
+
+  # ── Blackbox FastAPI + MCP (port 8001) ─────────────────────
+  # Same metrics as backend. MCP SSE sub-app is not instrumented
+  # (its traffic is tracked indirectly via Celery task lifecycle).
+  - job_name: "blackbox"
+    static_configs:
+      - targets: ["drdo-blackbox:8001"]
+        labels:
+          service: "blackbox"
+          component: "fastapi"
+
+  # ── cAdvisor — Docker container metrics ────────────────────
+  # Exposes per-container CPU, memory, network, disk I/O.
+  # Metric names: container_cpu_usage_seconds_total,
+  #   container_memory_usage_bytes, container_network_*
+  - job_name: "cadvisor"
+    static_configs:
+      - targets: ["cadvisor:8080"]
+        labels:
+          component: "docker"

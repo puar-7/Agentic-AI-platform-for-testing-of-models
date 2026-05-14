@@ -53,6 +53,7 @@ from backend.nodes.chat.chat_llm_node          import ChatLLMNode
 from backend.llm.hf_client                    import get_llm
 from backend.graph.unified_graph               import UnifiedGraph
 
+from prometheus_fastapi_instrumentator import Instrumentator
 import os
 
 INDEX_PATH = "backend/storage/index/index.pkl"
@@ -100,7 +101,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-
+# ------------------------------------------------------------------
+# Prometheus metrics — auto-instruments all endpoints
+# ------------------------------------------------------------------
+Instrumentator().instrument(app).expose(app)
 # ------------------------------------------------------------------
 # Static file mounts
 # ------------------------------------------------------------------

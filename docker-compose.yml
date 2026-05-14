@@ -203,8 +203,104 @@ services:
       - backend
 
 
+  # ── Prometheus (Metrics Database) ───────────────────────────
+  # Scrapes /metrics from backend, blackbox, and cAdvisor every 15s.
+  # Query UI at http://localhost:9090
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: drdo-prometheus
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=7d"
+    depends_on:
+      - backend
+      - blackbox
+ 
+ 
+  # ── Loki (Log Aggregation) ─────────────────────────────────
+  # Receives logs from Promtail, stores them, makes them queryable.
+  # API at http://localhost:3100 (not typically accessed directly).
+  loki:
+    image: grafana/loki:3.0.0
+    container_name: drdo-loki
+    restart: unless-stopped
+    ports:
+      - "3100:3100"
+    volumes:
+      - ./monitoring/loki/loki-config.yml:/etc/loki/loki-config.yml:ro
+      - loki_data:/loki
+    command: -config.file=/etc/loki/loki-config.yml
+ 
+ 
+  # ── Promtail (Log Collector) ────────────────────────────────
+  # Reads Docker container log files from the host filesystem and
+  # ships them to Loki. Needs read-only access to Docker's log
+  # directory and the Docker socket (for container metadata).
+  promtail:
+    image: grafana/promtail:3.0.0
+    container_name: drdo-promtail
+    restart: unless-stopped
+    volumes:
+      - ./monitoring/promtail/promtail-config.yml:/etc/promtail/promtail-config.yml:ro
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    command: -config.file=/etc/promtail/promtail-config.yml
+    depends_on:
+      - loki
+ 
+ 
+  # ── Grafana (Dashboards & Visualization) ────────────────────
+  # Unified dashboard for metrics (Prometheus) and logs (Loki).
+  # Access at http://localhost:3000
+  # Default credentials: admin / admin (change on first login).
+  grafana:
+    image: grafana/grafana:latest
+    container_name: drdo-grafana
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
+      - loki
+ 
+ 
+  # ── cAdvisor (Container Metrics Exporter) ───────────────────
+  # Exposes per-container CPU, memory, network, disk I/O metrics
+  # at :8080/metrics for Prometheus to scrape.
+  # Dashboard at http://localhost:8080 (basic built-in UI).
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:latest
+    container_name: drdo-cadvisor
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+    privileged: true
+
 volumes:
   mongo_data:
     name: drdo_mongo_data
   redis_data:
     name: drdo_redis_data
+    
+  loki_data:
+    name: drdo_loki_data
+  grafana_data:
+    name: drdo_grafana_data

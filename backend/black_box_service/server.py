@@ -29,6 +29,8 @@ from backend.black_box_service.redis_utils import (
 
 from backend.black_box_service.mcp_tools import mcp as black_box_mcp
 
+from prometheus_fastapi_instrumentator import Instrumentator
+
 app = FastAPI(title="Black-Box Integration Service")
 
 # Base directory for all per-job isolated workspaces.
@@ -43,7 +45,10 @@ JOBS_BASE_DIR = os.path.abspath("./backend/storage/shared_workspace/jobs")
 mcp_app = black_box_mcp.http_app(transport="sse")
 app.mount("/mcp", mcp_app)
 
-
+# ------------------------------------------------------------------
+# Prometheus metrics
+# ------------------------------------------------------------------
+Instrumentator().instrument(app).expose(app)
 # ---------------------------------------------------------
 # SCHEMAS
 # ---------------------------------------------------------

@@ -1,0 +1,24 @@
+# =============================================================
+# Grafana Dashboard Provisioning
+#
+# Auto-loads dashboard JSON files from /var/lib/grafana/dashboards
+# on startup. Place .json dashboard files in:
+#   monitoring/grafana/dashboards/
+# and they'll appear in Grafana automatically.
+#
+# updateIntervalSeconds: 30 — Grafana checks for new/updated
+# dashboard files every 30 seconds.
+# =============================================================
+
+apiVersion: 1
+
+providers:
+  - name: "default"
+    orgId: 1
+    folder: ""
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false
