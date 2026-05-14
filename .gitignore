@@ -64,7 +64,7 @@ drdo_images.tar
 backend/storage/reports/*
 !backend/storage/reports/.gitkeep
 
-
+docs 
 backend/storage/shared_workspace/
 backend/storage/reports/
 backend/storage/index/
