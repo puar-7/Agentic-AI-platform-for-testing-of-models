@@ -1,7 +1,30 @@
+"""
+backend/nodes/chat/chat_llm_node.py
+
+Monitoring enhancement:
+    - Added llm_inference_duration_seconds Prometheus histogram to track
+      LLM call latency per provider. Exposed automatically via the
+      /metrics endpoint already registered by prometheus-fastapi-instrumentator.
+"""
+
 from typing import Dict, List
 import re
+import time
 from backend.graph.state import GraphState
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage, BaseMessage
+
+from prometheus_client import Histogram
+
+# ------------------------------------------------------------------
+# Prometheus metrics — declared at module level (singleton per process)
+# ------------------------------------------------------------------
+
+LLM_INFERENCE_DURATION = Histogram(
+    "llm_inference_duration_seconds",
+    "Time spent waiting for the LLM to generate a chat response",
+    labelnames=["provider"],
+    buckets=(0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0),
+)
 
 
 class ChatLLMNode:
@@ -79,7 +102,10 @@ Do NOT proactively introduce document information unless explicitly asked."""
 
         # Resolve LLM: use per-request provider if specified, else default
         llm = self.llm
+        provider_label = "default"
+
         if state.llm_provider:
+            provider_label = state.llm_provider
             try:
                 from backend.llm.hf_client import get_llm
                 llm = get_llm(provider=state.llm_provider)
@@ -88,6 +114,7 @@ Do NOT proactively introduce document information unless explicitly asked."""
                     f"[ChatLLMNode] Could not load provider "
                     f"'{state.llm_provider}': {e}. Using default."
                 )
+                provider_label = "default"
 
         # Build document context (empty string if no docs retrieved)
         doc_context = ""
@@ -125,10 +152,16 @@ Do NOT proactively introduce document information unless explicitly asked."""
 
         messages.append(HumanMessage(content=user_message_text))
 
+        # ----------------------------------------------------------
+        # LLM invocation — timed for Prometheus
+        # ----------------------------------------------------------
+        start = time.perf_counter()
         response = llm.invoke(messages)
-        # Strip <think>...</think> reasoning block exposed by reasoning models (e.g. sarvam-m)
-        
-        content = re.sub(r"<think>.*?</think>", "", response.content, flags=re.DOTALL).strip()
+        elapsed = time.perf_counter() - start
 
+        LLM_INFERENCE_DURATION.labels(provider=provider_label).observe(elapsed)
+
+        # Strip <think>...</think> reasoning block exposed by reasoning models (e.g. sarvam-m)
+        content = re.sub(r"<think>.*?</think>", "", response.content, flags=re.DOTALL).strip()
 
         return {"chat_response": content}

@@ -5,6 +5,8 @@
 #   - Backend FastAPI   (drdo-backend:8000/metrics)
 #   - Blackbox FastAPI  (drdo-blackbox:8001/metrics)
 #   - cAdvisor          (cadvisor:8080/metrics)  — container stats
+#   - Redis Exporter    (redis-exporter:9121/metrics)  — Redis stats
+#   - MongoDB Exporter  (mongodb-exporter:9216/metrics) — MongoDB stats
 #   - Prometheus itself (localhost:9090/metrics)  — self-monitoring
 #
 # All targets use Docker Compose service names for DNS resolution.
@@ -27,6 +29,9 @@ scrape_configs:
   # Metrics exposed by prometheus-fastapi-instrumentator:
   #   http_requests_total, http_request_duration_seconds,
   #   http_requests_in_progress
+  # Custom application metrics (added via prometheus_client):
+  #   llm_inference_duration_seconds, rag_retrieval_duration_seconds,
+  #   rag_chunks_returned
   - job_name: "backend"
     static_configs:
       - targets: ["drdo-backend:8000"]
@@ -53,3 +58,25 @@ scrape_configs:
       - targets: ["cadvisor:8080"]
         labels:
           component: "docker"
+
+  # ── Redis Exporter — Redis server metrics ──────────────────
+  # Exposes: redis_memory_used_bytes, redis_connected_clients,
+  #   redis_commands_total, redis_keyspace_keys, redis_uptime_in_seconds
+  # Source: oliver006/redis_exporter
+  - job_name: "redis"
+    static_configs:
+      - targets: ["redis-exporter:9121"]
+        labels:
+          service: "redis"
+          component: "redis"
+
+  # ── MongoDB Exporter — MongoDB server metrics ──────────────
+  # Exposes: mongodb_ss_connections, mongodb_ss_opcounters_*,
+  #   mongodb_dbstats_dataSize, mongodb_dbstats_collections
+  # Source: percona/mongodb_exporter
+  - job_name: "mongodb"
+    static_configs:
+      - targets: ["mongodb-exporter:9216"]
+        labels:
+          service: "mongodb"
+          component: "mongodb"

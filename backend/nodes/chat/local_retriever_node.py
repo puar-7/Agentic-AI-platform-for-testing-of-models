@@ -9,6 +9,12 @@ Changes from original:
     - __call__ is fully safe for concurrent async requests because each
       invocation reads its own GraphState and never touches global state.
 
+Monitoring enhancement:
+    - Added rag_retrieval_duration_seconds Prometheus histogram to track
+      retrieval latency per store type (shared vs session).
+    - Added rag_chunks_returned Prometheus gauge to track how many chunks
+      are returned per retrieval call.
+
 Why the original was broken:
     The previous version mutated app.state.document_store in chat_routes.py
     before calling the graph, and restored it in a finally block. Because
@@ -20,13 +26,33 @@ Why the original was broken:
 """
 
 from typing import Dict, Optional, TYPE_CHECKING
+import time
 
 from backend.graph.state import GraphState
 from backend.services.document_store import DocumentStore
 
+from prometheus_client import Histogram, Gauge
+
 if TYPE_CHECKING:
     # Avoid circular import at runtime; used only for type annotations
     from backend.services.session_document_store import SessionDocumentStoreManager
+
+# ------------------------------------------------------------------
+# Prometheus metrics — declared at module level (singleton per process)
+# ------------------------------------------------------------------
+
+RAG_RETRIEVAL_DURATION = Histogram(
+    "rag_retrieval_duration_seconds",
+    "Time spent performing hybrid document retrieval (FAISS + BM25)",
+    labelnames=["store_type"],
+    buckets=(0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0),
+)
+
+RAG_CHUNKS_RETURNED = Gauge(
+    "rag_chunks_returned",
+    "Number of document chunks returned by the last retrieval call",
+    labelnames=["store_type"],
+)
 
 
 class LocalRetrieverNode:
@@ -98,9 +124,9 @@ class LocalRetrieverNode:
 
         store = self._resolve_store(state)
 
-        # Diagnostic label for logs — never expose session_id in production logs
+        # Diagnostic label for logs and metrics
         store_label = (
-            f"session:{state.session_id}"
+            "session"
             if not state.is_persistent and state.session_id
             else "shared"
         )
@@ -111,15 +137,24 @@ class LocalRetrieverNode:
 
         if store.vector_store is None or store.bm25 is None:
             print("[LocalRetrieverNode] No indexes found. Skipping retrieval.")
+            RAG_CHUNKS_RETURNED.labels(store_type=store_label).set(0)
             return {"retrieved_docs": []}
 
+        # ----------------------------------------------------------
+        # Hybrid retrieval — timed for Prometheus
+        # ----------------------------------------------------------
+        start = time.perf_counter()
         retrieved_docs = store.hybrid_retrieve(state.user_message)
+        elapsed = time.perf_counter() - start
+
+        RAG_RETRIEVAL_DURATION.labels(store_type=store_label).observe(elapsed)
+        RAG_CHUNKS_RETURNED.labels(store_type=store_label).set(len(retrieved_docs))
 
         for doc in retrieved_docs:
             doc.metadata["source_type"] = "document"
 
         print(
             f"[LocalRetrieverNode] Retrieved {len(retrieved_docs)} chunks "
-            f"from {store_label}."
+            f"from {store_label} in {elapsed:.3f}s."
         )
         return {"retrieved_docs": retrieved_docs}

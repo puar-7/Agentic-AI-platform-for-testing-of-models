@@ -9,6 +9,9 @@
 #   2. Loki (logs) — container logs from all services
 #
 # Both use Docker Compose service names for DNS resolution.
+#
+# NOTE: Explicit UIDs are set so dashboards can reference them
+# directly without relying on template variable resolution.
 # =============================================================
 
 apiVersion: 1
@@ -17,6 +20,7 @@ datasources:
 
   - name: Prometheus
     type: prometheus
+    uid: prometheus
     access: proxy
     url: http://prometheus:9090
     isDefault: true
@@ -24,6 +28,7 @@ datasources:
 
   - name: Loki
     type: loki
+    uid: loki
     access: proxy
     url: http://loki:3100
     editable: true

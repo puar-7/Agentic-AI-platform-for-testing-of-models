@@ -294,6 +294,41 @@ services:
       - /var/lib/docker/:/var/lib/docker:ro
     privileged: true
 
+# ── Redis Exporter (Redis Metrics for Prometheus) ────────────
+  # Connects to the Redis instance and exposes metrics at :9121/metrics.
+  # Tracks: memory usage, connected clients, commands/sec, keyspace size.
+  # Dashboard: Grafana infrastructure dashboard panel.
+  redis-exporter:
+    image: oliver006/redis_exporter:latest
+    container_name: drdo-redis-exporter
+    restart: unless-stopped
+    ports:
+      - "9121:9121"
+    environment:
+      - REDIS_ADDR=redis://redis:6379
+    depends_on:
+      redis:
+        condition: service_healthy
+
+
+  # ── MongoDB Exporter (MongoDB Metrics for Prometheus) ───────
+  # Connects to MongoDB and exposes metrics at :9216/metrics.
+  # Tracks: connections, operations/sec, database sizes, collection counts.
+  # Dashboard: Grafana infrastructure dashboard panel.
+  mongodb-exporter:
+    image: percona/mongodb_exporter:0.43.1
+    container_name: drdo-mongodb-exporter
+    restart: unless-stopped
+    ports:
+      - "9216:9216"
+    command:
+      - "--mongodb.uri=mongodb://mongo:27017"
+      - "--collect-all"
+      - "--compatible-mode"
+    depends_on:
+      mongo:
+        condition: service_started
+
 volumes:
   mongo_data:
     name: drdo_mongo_data

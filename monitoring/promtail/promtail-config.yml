@@ -4,17 +4,20 @@
 # Collects logs from all Docker containers and ships them to Loki.
 #
 # How it works:
-#   1. Promtail reads Docker container log files from the host
-#      filesystem (mounted read-only into the Promtail container).
-#   2. It extracts the container name from the log file path using
-#      a relabel rule, making logs filterable by container in Grafana.
-#   3. Logs are pushed to Loki at http://loki:3100/loki/api/v1/push.
+#   1. Promtail uses Docker service discovery (docker_sd_configs)
+#      to auto-detect running containers via the Docker socket.
+#   2. Each container's logs get labeled with the container name
+#      automatically — no manual relabel rules needed.
+#   3. Pipeline stages extract structured labels (level, component)
+#      from Python/uvicorn log lines for efficient Loki filtering.
+#   4. Logs are pushed to Loki at http://loki:3100/loki/api/v1/push.
 #
 # Log query examples in Grafana:
-#   {container="drdo-backend"}             — all backend logs
-#   {container="drdo-celery-worker"}       — all worker logs
-#   {container="drdo-backend"} |= "ERROR"  — backend errors only
-#   {job="docker"}                         — all container logs
+#   {container="drdo-backend"}                        — all backend logs
+#   {container="drdo-celery-worker"}                  — all worker logs
+#   {container="drdo-backend"} | level="ERROR"        — backend errors (label)
+#   {container="drdo-backend"} |= "ChatLLMNode"       — LLM node logs
+#   {job="docker"} | level=~"ERROR|CRITICAL"          — all errors across stack
 # =============================================================
 
 server:
@@ -29,24 +32,59 @@ clients:
 
 scrape_configs:
 
-  # ── Docker container logs ──────────────────────────────────
-  # Reads JSON log files written by Docker's default json-file
-  # logging driver. Each container's logs are at:
-  #   /var/lib/docker/containers/<container_id>/<container_id>-json.log
+  # ── Docker container logs (auto-discovered) ────────────────
+  # docker_sd_configs uses the Docker socket to discover all running
+  # containers and automatically provides labels:
+  #   __meta_docker_container_name  → container name (e.g. /drdo-backend)
+  #   __meta_docker_container_log_stream → stdout/stderr
   #
-  # The relabel_configs extract the container ID from the path,
-  # then use the Docker API (via the mounted docker.sock) to
-  # resolve the container name for human-readable labels.
+  # relabel_configs maps these internal __meta_ labels to the
+  # user-facing labels that appear in Loki queries.
   - job_name: docker
-    static_configs:
-      - targets:
-          - localhost
-        labels:
-          job: docker
-          __path__: /var/lib/docker/containers/*/*-json.log
+    docker_sd_configs:
+      - host: "unix:///var/run/docker.sock"
+        refresh_interval: 5s
+
+    relabel_configs:
+      # Extract container name and strip the leading '/' that Docker adds.
+      # /drdo-backend → drdo-backend
+      - source_labels: ["__meta_docker_container_name"]
+        regex: "/(.*)"
+        target_label: "container"
+
+      # Use the container's log stream path as the target for log tailing
+      - source_labels: ["__meta_docker_container_log_stream"]
+        target_label: "stream"
 
     pipeline_stages:
+
+      # ── Stage 1: Unwrap Docker JSON envelope ───────────────
       # Docker json-file driver wraps each log line in JSON:
       #   {"log":"actual message\n","stream":"stdout","time":"..."}
-      # This stage unwraps it.
+      # This stage unwraps it so subsequent stages see the raw log text.
       - docker: {}
+
+      # ── Stage 2: Extract log level from Uvicorn/Python lines ─
+      # Matches patterns like:
+      #   "INFO:     172.19.0.1:52344 - ..."     (uvicorn access logs)
+      #   "INFO:     Started server process"      (uvicorn lifecycle)
+      #   "WARNING:  some warning message"        (Python logging)
+      #   "ERROR: ..."                            (bare level prefix)
+      - regex:
+          expression: '(?i)^(?:\S+ )?(?P<level>DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL)[:\s]'
+
+      # ── Stage 3: Extract component from bracketed prefixes ──
+      # Matches patterns like:
+      #   "[ChatLLMNode] Could not load provider..."
+      #   "[LocalRetrieverNode] store=shared ..."
+      #   "[DocumentStore] Loading persisted index..."
+      #   "[LLM Factory] Loading Sarvam..."
+      - regex:
+          expression: '\[(?P<component>[A-Za-z_]+(?:Node|Store|Factory|Config)?)\]'
+
+      # ── Stage 4: Promote extracted fields to Loki labels ────
+      # Only fields that were successfully extracted become labels.
+      # Missing fields are silently skipped (no empty labels created).
+      - labels:
+          level:
+          component:
