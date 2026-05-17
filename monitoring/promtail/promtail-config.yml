@@ -46,6 +46,13 @@ scrape_configs:
         refresh_interval: 5s
 
     relabel_configs:
+      # Explicitly set the 'job' label so Loki queries like
+      # {job="docker"} work. docker_sd_configs does NOT auto-promote
+      # job_name to a label (unlike static_configs).
+      - action: replace
+        target_label: "job"
+        replacement: "docker"
+
       # Extract container name and strip the leading '/' that Docker adds.
       # /drdo-backend → drdo-backend
       - source_labels: ["__meta_docker_container_name"]
