@@ -10,10 +10,17 @@
 #   flower         — Celery task dashboard (port 5555)
 #   frontend       — Streamlit UI (port 8501)
 #
+# Optional (profile-gated):
+#   minio          — S3-compatible object storage (profile: minio)
+#   vllm           — GPU inference server (profile: gpu)
+#
 # Usage:
-#   docker compose up -d                    # Start all services
-#   docker compose logs -f celery-worker    # Watch pipeline progress
-#   docker compose down                     # Stop all services
+#   docker compose up -d                         # Core services only
+#   docker compose --profile minio up -d         # Core + MinIO storage
+#   docker compose --profile gpu up -d           # Core + vLLM (GPU machine)
+#   docker compose --profile minio --profile gpu up -d  # All services
+#   docker compose logs -f celery-worker         # Watch pipeline progress
+#   docker compose down                          # Stop all services
 #
 # Flower dashboard: http://localhost:5555
 #   Default credentials: admin / drdo2024
@@ -77,6 +84,15 @@ services:
       - BLACK_BOX_MCP_URL=http://blackbox:8001/mcp/sse
       - HF_HOME=/app/.cache/huggingface
       - SENTENCE_TRANSFORMERS_HOME=/app/.cache/huggingface
+      - STORAGE_BACKEND=${STORAGE_BACKEND:-local}
+      - MINIO_ENDPOINT=minio:9000
+      - MINIO_ACCESS_KEY=${MINIO_ACCESS_KEY:-minioadmin}
+      - MINIO_SECRET_KEY=${MINIO_SECRET_KEY:-minioadmin}
+      - MINIO_SECURE=false
+
+      - VLLM_BASE_URL=${VLLM_BASE_URL:-http://vllm:8000/v1}
+      - VLLM_MODEL=${VLLM_MODEL:-meta-llama/Meta-Llama-3-8B-Instruct}
+      - VLLM_API_KEY=${VLLM_API_KEY:-}
     volumes:
       - ./offline_models/huggingface:/app/.cache/huggingface
       - ./backend/storage/uploads:/app/backend/storage/uploads
@@ -103,6 +119,11 @@ services:
       - TORCH_HOME=/app/.cache/torch
       - PYTHONUNBUFFERED=1
       - REDIS_URL=redis://redis:6379/0
+      - STORAGE_BACKEND=${STORAGE_BACKEND:-local}
+      - MINIO_ENDPOINT=minio:9000
+      - MINIO_ACCESS_KEY=${MINIO_ACCESS_KEY:-minioadmin}
+      - MINIO_SECRET_KEY=${MINIO_SECRET_KEY:-minioadmin}
+      - MINIO_SECURE=false
     volumes:
       - ./offline_models/torch:/app/.cache/torch
       - ./backend/storage/shared_workspace:/app/backend/storage/shared_workspace
@@ -150,6 +171,15 @@ services:
       - HF_TOKEN=${HUGGINGFACEHUB_API_TOKEN}
       - SARVAM_API_KEY=${SARVAM_API_KEY}
       - SARVAM_MODEL=${SARVAM_MODEL:-sarvam-m}
+      - STORAGE_BACKEND=${STORAGE_BACKEND:-local}
+      - MINIO_ENDPOINT=minio:9000
+      - MINIO_ACCESS_KEY=${MINIO_ACCESS_KEY:-minioadmin}
+      - MINIO_SECRET_KEY=${MINIO_SECRET_KEY:-minioadmin}
+      - MINIO_SECURE=false
+
+      - VLLM_BASE_URL=${VLLM_BASE_URL:-http://vllm:8000/v1}
+      - VLLM_MODEL=${VLLM_MODEL:-meta-llama/Meta-Llama-3-8B-Instruct}
+      - VLLM_API_KEY=${VLLM_API_KEY:-}
     volumes:
       - ./offline_models/torch:/app/.cache/torch
       - ./backend/storage/shared_workspace:/app/backend/storage/shared_workspace
@@ -329,6 +359,80 @@ services:
       mongo:
         condition: service_started
 
+
+  # ── MinIO (S3-Compatible Object Storage) ──────────────────────
+  # OPTIONAL — only needed when STORAGE_BACKEND=minio in .env.
+  # Start with: docker compose --profile minio up
+  # Console UI at http://localhost:9001 (minioadmin/minioadmin)
+  minio:
+    image: minio/minio:latest
+    container_name: drdo-minio
+    restart: unless-stopped
+    profiles: ["minio"]
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      - MINIO_ROOT_USER=${MINIO_ACCESS_KEY:-minioadmin}
+      - MINIO_ROOT_PASSWORD=${MINIO_SECRET_KEY:-minioadmin}
+    volumes:
+      - minio_data:/data
+    command: server /data --console-address ":9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── vLLM (GPU Inference Server) ─────────────────────────────
+  # OPTIONAL — only deploy on machines with NVIDIA GPU.
+  # Start with: docker compose --profile gpu up
+  # Exposes OpenAI-compatible API at http://localhost:8100/v1
+  #
+  # Port 8100 avoids conflict with backend (8000) and blackbox (8001).
+  #
+  # Prerequisites on the host:
+  #   1. NVIDIA driver installed
+  #   2. nvidia-container-toolkit installed
+  #   3. Docker configured with nvidia runtime
+  #
+  # To use from your laptop (no GPU):
+  #   - Run vLLM on your guide's GPU machine
+  #   - Set VLLM_BASE_URL=http://<guide-ip>:8100/v1 in .env
+  #   - Set LLM_PROVIDER=vllm in .env
+  #   - Do NOT include this service in docker-compose on your laptop
+  #
+  # Model download:
+  #   First startup downloads the model from HuggingFace (~16 GB for
+  #   Llama 3 8B).  Subsequent starts use the cached weights in the
+  #   vllm_cache volume.  Set HF_TOKEN if the model is gated.
+  vllm:
+    image: vllm/vllm-openai:latest
+    container_name: drdo-vllm
+    restart: unless-stopped
+    profiles: ["gpu"]
+    ports:
+      - "8100:8000"     # Map container 8000 → host 8100
+    environment:
+      - HF_TOKEN=${HUGGINGFACEHUB_API_TOKEN}
+      - VLLM_API_KEY=${VLLM_API_KEY:-}
+    volumes:
+      - vllm_cache:/root/.cache/huggingface
+    command: >
+      --model ${VLLM_MODEL:-meta-llama/Meta-Llama-3-8B-Instruct}
+      --dtype auto
+      --max-model-len ${VLLM_MAX_MODEL_LEN:-4096}
+      --gpu-memory-utilization 0.90
+      --trust-remote-code
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+
 volumes:
   mongo_data:
     name: drdo_mongo_data
@@ -339,3 +443,9 @@ volumes:
     name: drdo_loki_data
   grafana_data:
     name: drdo_grafana_data
+
+  minio_data:
+    name: drdo_minio_data  
+
+  vllm_cache:
+    name: drdo_vllm_cache  

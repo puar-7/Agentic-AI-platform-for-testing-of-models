@@ -49,3 +49,4 @@ langchain-ollama>=0.1.0
 langchain-openai>=0.1.0
 
 prometheus-fastapi-instrumentator>=6.0.0
+minio>=7.2.0

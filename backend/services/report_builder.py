@@ -223,6 +223,17 @@ class ReportBuilder:
         output_path = os.path.join(REPORTS_DIR, f"{report_id}.docx")
         doc.save(output_path)
         logger.info(f"[ReportBuilder] Saved: {output_path}")
+
+        # ── Sync report to storage backend (no-op for local) ─────
+        try:
+            from backend.services.storage_sync import sync_report_to_storage
+            sync_report_to_storage(output_path)
+        except Exception as exc:
+            logger.warning(
+                f"[ReportBuilder] Storage sync failed (non-fatal): "
+                f"{type(exc).__name__}: {exc}"
+            )
+
         return output_path
 
     # ----------------------------------------------------------
@@ -717,31 +728,51 @@ class ReportBuilder:
         Convert a report image URL to an absolute filesystem path so
         python-docx can embed the image in the .docx file.
 
+        Resolution order:
+            1. Try the storage backend (works for both local and MinIO).
+               - local:  returns the direct filesystem path (same as before)
+               - minio:  downloads to a temp file, returns that path
+            2. Fall back to direct filesystem path constants (legacy).
+
         Handles two URL schemes:
 
         Phase 1 (new):
             /jobs/{job_id}/outputs/heatmaps/overlays/{fname}
-            → backend/storage/shared_workspace/jobs/{job_id}/outputs/heatmaps/overlays/{fname}
+            → storage.get_local_path("job-artifacts", "{job_id}/outputs/...")
 
         Legacy (pre-Phase 1):
             /outputs/heatmaps/overlays/{fname}
-            → backend/storage/shared_workspace/outputs/heatmaps/overlays/{fname}
-
-        Any unrecognised prefix falls back to the legacy path mapping.
+            → storage.get_local_path("shared-outputs", "heatmaps/overlays/...")
         """
         if not url:
             return ""
 
+        # ── Try storage backend first ────────────────────────────
+        try:
+            from backend.services.storage_factory import get_storage_backend
+            storage = get_storage_backend()
+
+            if url.startswith("/jobs/"):
+                key = url[len("/jobs/"):].lstrip("/")
+                path = storage.get_local_path("job-artifacts", key)
+                if path:
+                    return path
+
+            elif url.startswith("/outputs"):
+                key = url[len("/outputs"):].lstrip("/")
+                path = storage.get_local_path("shared-outputs", key)
+                if path:
+                    return path
+        except Exception:
+            pass  # Fall through to legacy path resolution
+
+        # ── Legacy fallback — direct filesystem paths ────────────
         if url.startswith("/jobs/"):
-            # Phase 1 per-job URL
-            # Strip leading /jobs/ to get: {job_id}/outputs/heatmaps/...
             relative = url[len("/jobs/"):].lstrip("/")
             return os.path.join(JOBS_DIR, relative)
 
         if url.startswith("/outputs"):
-            # Legacy global URL
             relative = url[len("/outputs"):].lstrip("/")
             return os.path.join(SHARED_OUTPUTS_DIR, relative)
 
-        # Fallback — treat as relative to legacy outputs dir
         return os.path.join(SHARED_OUTPUTS_DIR, url.lstrip("/"))

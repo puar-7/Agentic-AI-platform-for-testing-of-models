@@ -216,6 +216,26 @@ def run_blackbox_pipeline(
         f"images={len(result.get('images', []))}"
     )
 
+    # ------------------------------------------------------------------
+    # Sync pipeline outputs to storage backend.
+    # When STORAGE_BACKEND=local this is a no-op (files already in place).
+    # When STORAGE_BACKEND=minio this uploads heatmaps, metrics, etc.
+    # Non-fatal: a sync failure must never mark the pipeline as FAILED.
+    # ------------------------------------------------------------------
+    try:
+        from backend.services.storage_sync import sync_job_outputs_to_storage
+        synced = sync_job_outputs_to_storage(
+            job_id=job_id,
+            workspace_dir=workspace_dir,
+        )
+        if synced > 0:
+            print(f"[Task:{job_id}] Synced {synced} output files to storage backend")
+    except Exception as exc:
+        print(
+            f"[Task:{job_id}] WARNING: Storage sync failed (non-fatal): "
+            f"{type(exc).__name__}: {exc}"
+        )
+
     # Return value is stored in Redis by Celery.
     # AsyncResult(job_id).result == this dict when state == SUCCESS.
     return result

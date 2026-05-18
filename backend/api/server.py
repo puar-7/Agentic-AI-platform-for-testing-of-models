@@ -286,6 +286,20 @@ def startup_event():
     app.state.session_doc_manager = SessionDocumentStoreManager()
     print("[SessionDocStore] Ephemeral session store manager initialised.")
 
+    from backend.services.storage_factory import get_storage_backend
+    try:
+        app.state.storage = get_storage_backend()
+        print(f"[Storage] Backend initialised: {type(app.state.storage).__name__}")
+    except Exception as exc:
+        print(
+            f"[Storage] WARNING: Could not initialise storage backend: "
+            f"{type(exc).__name__}: {exc}. "
+            "Falling back to local filesystem."
+        )
+        from backend.services.local_storage_backend import LocalStorageBackend
+        app.state.storage = LocalStorageBackend()
+
+
     # Step 9 — Nodes and graph
     retriever = LocalRetrieverNode(
         shared_document_store=store,
@@ -364,6 +378,7 @@ def health_check():
         "user_store":            app.state.user_store is not None,
         "chat_store":            app.state.chat_store is not None,
         "plugin_registry":       app.state.plugin_store is not None,
+        "storage_backend": type(app.state.storage).__name__,
         "doc_metadata_store":    app.state.doc_metadata_store is not None,
         "active_session_stores": (
             session_doc_manager.active_count()

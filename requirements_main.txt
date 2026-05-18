@@ -31,3 +31,4 @@ passlib[bcrypt]>=1.7.4
 bcrypt<4.1.0
 
 prometheus-fastapi-instrumentator>=6.0.0
+minio>=7.2.0

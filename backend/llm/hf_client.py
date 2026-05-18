@@ -1,3 +1,31 @@
+"""
+backend/llm/hf_client.py
+
+LLM provider factory with caching.
+
+Supported providers (selected via LLM_PROVIDER env var):
+    "llama"   — HuggingFace Serverless Inference API (requires internet)
+    "sarvam"  — Sarvam API (cloud, requires SARVAM_API_KEY)
+    "ollama"  — Local Ollama instance (offline capable)
+    "vllm"    — Self-hosted vLLM server (GPU, OpenAI-compatible API)  ← NEW
+
+vLLM integration notes:
+    vLLM exposes an OpenAI-compatible /v1/chat/completions endpoint.
+    LangChain's ChatOpenAI class works out of the box — no custom
+    wrapper needed.  The API key is set to "dummy" because vLLM does
+    not require authentication by default (pass a real key if you
+    configured --api-key on the vLLM server).
+
+    Environment variables:
+        VLLM_BASE_URL  — e.g. http://192.168.1.50:8000/v1
+                         (your guide's GPU machine IP)
+        VLLM_MODEL     — model name loaded in vLLM
+                         (must match --model arg on server)
+
+    The vLLM server runs on the GPU machine only.  On machines without
+    a GPU (your laptop), keep LLM_PROVIDER=ollama or sarvam.
+"""
+
 import os
 from dotenv import load_dotenv
 
@@ -9,11 +37,14 @@ load_dotenv()
 # Each entry maps a provider name to the config needed to serve it.
 # "source" tells the factory which backend to use:
 #   "hf"     → HuggingFace Serverless Inference API (requires internet)
+#   "sarvam" → Sarvam API (cloud)
 #   "ollama" → Local Ollama instance (offline capable)
+#   "vllm"   → Self-hosted vLLM server (GPU)
 #
 # LLM_PROVIDER env var selects the active provider.
 # Default is "llama" (HF) for local development where a HF token exists.
 # Docker deployments set LLM_PROVIDER=ollama to use Ollama.
+# GPU deployments set LLM_PROVIDER=vllm to use vLLM.
 # ------------------------------------------------------------------
 _MODEL_REGISTRY = {
     "llama": {
@@ -23,13 +54,19 @@ _MODEL_REGISTRY = {
     },
     "sarvam": {
         "source":  "sarvam",
-        "repo_id": "sarvam-m",          # override via SARVAM_MODEL in .env
+        "repo_id": "sarvam-m",
         "display": "Sarvam (sarvam-m via Sarvam API)",
     },
     "ollama": {
         "source":  "ollama",
         "repo_id": "llama3.2:3b",
         "display": "Ollama local (model set by OLLAMA_MODEL env var)",
+    },
+    # ── NEW: vLLM provider ────────────────────────────────────
+    "vllm": {
+        "source":  "vllm",
+        "repo_id": "meta-llama/Meta-Llama-3-8B-Instruct",
+        "display": "vLLM self-hosted GPU inference",
     },
 }
 
@@ -73,25 +110,12 @@ def _create_ollama_chat(repo_id: str, temperature: float, max_new_tokens: int):
     Instantiates a model via a locally running Ollama instance.
 
     The model served is determined by (in order of priority):
-        1. OLLAMA_MODEL env var  — runtime override, useful for switching
-                                   models without code changes
-        2. repo_id from registry — the default for this provider entry
-
-    Connection target:
-        OLLAMA_BASE_URL env var (default: http://localhost:11434)
-        In Docker Compose this is set to http://ollama:11434
-
-    Requires: pip install langchain-ollama
+        1. OLLAMA_MODEL env var  — e.g. "llama3.2:3b"
+        2. repo_id from registry — defaults to "llama3.2:3b"
     """
-    try:
-        from langchain_ollama import ChatOllama
-    except ImportError:
-        raise ImportError(
-            "langchain-ollama is required for Ollama backend. "
-            "Run: pip install langchain-ollama"
-        )
+    from langchain_ollama import ChatOllama
 
-    base_url        = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+    base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
     effective_model = os.getenv("OLLAMA_MODEL", repo_id)
 
     print(
@@ -101,16 +125,19 @@ def _create_ollama_chat(repo_id: str, temperature: float, max_new_tokens: int):
 
     return ChatOllama(
         model=effective_model,
+        base_url=base_url,
         temperature=temperature,
         num_predict=max_new_tokens,
-        base_url=base_url,
     )
 
 
+# ------------------------------------------------------------------
+# Backend: Sarvam API
+# ------------------------------------------------------------------
+
 def _create_sarvam_chat(repo_id: str, temperature: float, max_new_tokens: int):
     """
-    Instantiates a Sarvam model via Sarvam's OpenAI-compatible API.
-    Requires SARVAM_API_KEY in environment.
+    Instantiates a model via the Sarvam API (OpenAI-compatible).
 
     The model served is determined by (in order of priority):
         1. SARVAM_MODEL env var  — e.g. "sarvam-1" or "sarvam-m"
@@ -146,6 +173,58 @@ def _create_sarvam_chat(repo_id: str, temperature: float, max_new_tokens: int):
         max_tokens=max_new_tokens,
     )
 
+
+# ------------------------------------------------------------------
+# Backend: vLLM (self-hosted GPU, OpenAI-compatible API)
+# ------------------------------------------------------------------
+
+def _create_vllm_chat(repo_id: str, temperature: float, max_new_tokens: int):
+    """
+    Instantiates a model via a self-hosted vLLM inference server.
+
+    vLLM exposes an OpenAI-compatible /v1/chat/completions endpoint,
+    so we reuse LangChain's ChatOpenAI class — no custom wrapper needed.
+
+    The model served is determined by (in order of priority):
+        1. VLLM_MODEL env var    — must match the --model arg on the
+                                   vLLM server exactly
+        2. repo_id from registry — defaults to Meta-Llama-3-8B-Instruct
+
+    Environment variables:
+        VLLM_BASE_URL — full URL including /v1 suffix
+                        e.g. http://192.168.1.50:8000/v1
+        VLLM_MODEL    — model identifier loaded on the server
+        VLLM_API_KEY  — optional, only if --api-key was set on server
+    """
+    try:
+        from langchain_openai import ChatOpenAI
+    except ImportError:
+        raise ImportError(
+            "langchain-openai is required for vLLM backend. "
+            "Run: pip install langchain-openai"
+        )
+
+    base_url = os.getenv(
+        "VLLM_BASE_URL",
+        "http://localhost:8100/v1",
+    )
+    effective_model = os.getenv("VLLM_MODEL", repo_id)
+    api_key         = os.getenv("VLLM_API_KEY", "dummy")
+
+    print(
+        f"[LLM Factory] vLLM — base_url={base_url}  "
+        f"model={effective_model}"
+    )
+
+    return ChatOpenAI(
+        model=effective_model,
+        api_key=api_key,
+        base_url=base_url,
+        temperature=temperature,
+        max_tokens=max_new_tokens,
+    )
+
+
 # ------------------------------------------------------------------
 # Internal dispatcher
 # ------------------------------------------------------------------
@@ -156,12 +235,15 @@ def _create_llm(provider: str, temperature: float, max_new_tokens: int):
 
     if source == "hf":
         return _create_hf_chat(config["repo_id"], temperature, max_new_tokens)
-    
+
     if source == "sarvam":
         return _create_sarvam_chat(config["repo_id"], temperature, max_new_tokens)
 
     if source == "ollama":
         return _create_ollama_chat(config["repo_id"], temperature, max_new_tokens)
+
+    if source == "vllm":
+        return _create_vllm_chat(config["repo_id"], temperature, max_new_tokens)
 
     raise ValueError(
         f"Unknown source '{source}' in registry for provider '{provider}'."
@@ -192,7 +274,7 @@ def get_llm(
     Returns an LLM client, creating it on first call and caching for reuse.
 
     Args:
-        provider:       LLM provider name ("llama", "sarvam", "ollama").
+        provider:       LLM provider name ("llama", "sarvam", "ollama", "vllm").
                         If None, reads from LLM_PROVIDER env var.
                         This parameter enables per-request model selection
                         for multi-user chat.

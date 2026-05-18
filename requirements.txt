@@ -35,3 +35,9 @@ openpyxl
 # MCP — black-box microservice as MCP server, BlackBoxNode as MCP client
 fastmcp>=0.4.0
 mcp>=1.0.0
+
+# LLM — OpenAI-compatible backends (vLLM, Sarvam)
+langchain-openai>=0.1.0
+
+# Storage — S3-compatible object storage (MinIO)
+minio>=7.2.0
