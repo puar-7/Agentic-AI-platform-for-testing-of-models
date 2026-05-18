@@ -40,61 +40,21 @@ def _generate_llm_analysis(results: dict, module_name: str) -> str:
     spurious correlation results. Returns empty string on any failure.
     """
     try:
+        import json
+        from langchain_core.messages import HumanMessage, SystemMessage
         from backend.llm.hf_client import get_llm
-        from langchain_core.messages import SystemMessage, HumanMessage
 
-        summary = results.get("summary", {})
-        per_model = summary.get("per_model_summary", [])
-        region_breakdown = summary.get("region_breakdown", [])
-        conclusion_template = summary.get("conclusion", "")
-
-        # Build a compact context string from the numeric results
-        context_lines = [f"Module: {module_name}"]
-        context_lines.append(
-            f"Pairs processed: {results.get('pairs_processed', 0)}"
-        )
-        context_lines.append(
-            f"Models: {', '.join(results.get('models', []))}"
-        )
-        context_lines.append(
-            f"Explainers: {', '.join(results.get('explainers', []))}"
-        )
-
-        if per_model:
-            context_lines.append("\nPer-Model Aggregated Metrics:")
-            for row in per_model:
-                context_lines.append(
-                    f"  {row['Model']} / {row['Explainer']}: "
-                    f"CF Gap={row.get('Avg Counterfactual Gap','N/A')}  "
-                    f"Loc Ratio={row.get('Avg Localization Ratio','N/A')}  "
-                    f"AOPC={row.get('Avg AOPC','N/A')}  "
-                    f"Stability={row.get('Avg Spearman Stability','N/A')}"
-                )
-
-        if region_breakdown:
-            context_lines.append("\nTop Region Drops (sample):")
-            for row in region_breakdown[:6]:
-                context_lines.append(
-                    f"  {row['Model']} / {row['Region']}: "
-                    f"Drop={row.get('Avg Region Drop','N/A')}"
-                )
-
-        context_lines.append(
-            f"\nTemplate conclusion: {conclusion_template}"
-        )
-        context = "\n".join(context_lines)
+        context = json.dumps(results, indent=2, default=str)[:6000]
 
         system_prompt = (
-            "You are an XAI research analyst specialising in face recognition "
-            "and spurious correlation analysis. Generate a concise technical "
-            "assessment based on the provided pipeline results.\n"
-            "Do NOT invent numbers. Do NOT restate metrics already tabulated. "
-            "Be specific to the models, explainers, and regions shown."
+            "You are an XAI researcher specialising in face recognition systems. "
+            "Analyse the following spurious correlation pipeline results and provide "
+            "a structured assessment."
         )
 
         human_prompt = (
-            "Write exactly three sections for the analysis report "
-            "(use **heading** format):\n\n"
+            "Analyse the results below and produce a structured report with "
+            "these sections:\n\n"
             "**1. Spurious Reliance Assessment**\n"
             "Interpret the counterfactual gap and localization ratio. "
             "Which model/explainer pair shows the strongest causal alignment? "
@@ -188,6 +148,27 @@ def run_analysis_module(
         print(f"[Task:{job_id}] Module execution failed: {exc}")
         raise
 
+    # ------------------------------------------------------------------
+    # FIX (Issue #2): Sync analysis module outputs to storage backend.
+    # Mirrors the sync logic in tasks.py for the main black-box pipeline.
+    # When STORAGE_BACKEND=local this is a no-op (files already in place).
+    # When STORAGE_BACKEND=minio this uploads results, images, etc.
+    # Non-fatal: a sync failure must never mark the task as FAILED.
+    # ------------------------------------------------------------------
+    try:
+        from backend.services.storage_sync import sync_job_outputs_to_storage
+        synced = sync_job_outputs_to_storage(
+            job_id=job_id,
+            workspace_dir=workspace_dir,
+        )
+        if synced > 0:
+            print(f"[Task:{job_id}] Synced {synced} output files to storage backend")
+    except Exception as exc:
+        print(
+            f"[Task:{job_id}] WARNING: Storage sync failed (non-fatal): "
+            f"{type(exc).__name__}: {exc}"
+        )
+
     # Step 2 — LLM analysis (non-fatal)
     self.update_state(
         state="PROGRESS",
@@ -223,6 +204,22 @@ def run_analysis_module(
         builder = AnalysisReportBuilder()
         report_path = builder.build(report_data, job_id, module_name)
         print(f"[Task:{job_id}] Report saved: {report_path}")
+
+        # --------------------------------------------------------------
+        # FIX (Issue #3): Sync analysis report to storage backend.
+        # Mirrors sync_report_to_storage() call in report_builder.py.
+        # When STORAGE_BACKEND=local this is a no-op.
+        # When STORAGE_BACKEND=minio this uploads the .docx so it's
+        # downloadable via presigned URLs.
+        # --------------------------------------------------------------
+        try:
+            from backend.services.storage_sync import sync_report_to_storage
+            sync_report_to_storage(report_path)
+        except Exception as sync_exc:
+            logger.warning(
+                f"[Task:{job_id}] Report storage sync failed (non-fatal): "
+                f"{type(sync_exc).__name__}: {sync_exc}"
+            )
 
     except Exception as exc:
         # Log the full traceback so you can debug without manual repro

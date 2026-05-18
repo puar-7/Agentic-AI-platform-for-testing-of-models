@@ -76,4 +76,18 @@ def list_models():
         description="Local Ollama instance (offline capable)",
     ))
 
+    # vLLM (self-hosted GPU inference, OpenAI-compatible API)
+    vllm_url = os.getenv("VLLM_BASE_URL", "").strip()
+    vllm_model = os.getenv("VLLM_MODEL", "meta-llama/Meta-Llama-3-8B-Instruct")
+    vllm_configured = (
+        bool(vllm_url)
+        or os.getenv("LLM_PROVIDER", "").lower().strip() == "vllm"
+    )
+    models.append(ModelInfo(
+        id="vllm",
+        display_name=f"vLLM ({vllm_model})",
+        available=vllm_configured,
+        description="Self-hosted vLLM GPU inference server (OpenAI-compatible)",
+    ))
+
     return ModelListResponse(models=models)
