@@ -10,6 +10,9 @@ Changes from previous version:
       the index directory is no longer the right mechanism.
     - The index.pkl file (FAISS+BM25 on-disk snapshot) is explicitly
       deleted so a restarted server does not reload a stale index.
+    - Storage backend buckets ("uploads", "rag-indexes") are cleared
+      when STORAGE_BACKEND=minio so MinIO stays consistent with local
+      disk state. No-op for local backend.
     - All other behaviour (session-scoped clear, uploads dir clear,
       in-memory store reset) is unchanged.
 
@@ -57,6 +60,24 @@ def _clear_directory_contents(dir_path: str) -> None:
             print(f"[ClearRoutes] Failed to delete {file_path}: {e}")
 
 
+def _clear_storage_buckets() -> None:
+    """
+    Clear MinIO buckets that correspond to the local directories
+    being wiped. No-op for LocalStorageBackend.
+    """
+    try:
+        from backend.services.storage_sync import clear_storage_bucket
+        cleared_uploads = clear_storage_bucket("uploads")
+        cleared_indexes = clear_storage_bucket("rag-indexes")
+        if cleared_uploads or cleared_indexes:
+            print(
+                f"[ClearRoutes] Storage buckets cleared: "
+                f"uploads={cleared_uploads}, rag-indexes={cleared_indexes}"
+            )
+    except Exception as e:
+        print(f"[ClearRoutes] WARNING: Storage bucket clear failed (non-fatal): {e}")
+
+
 @router.post("/clear")
 def clear_all(
     request: Request,
@@ -75,6 +96,7 @@ def clear_all(
         - Deletes index.pkl (the on-disk FAISS+BM25 snapshot).
         - Clears MongoDB document metadata via DocumentMetadataStore.
         - Resets the global in-memory DocumentStore to an empty state.
+        - Clears "uploads" and "rag-indexes" MinIO buckets (if MinIO backend).
     """
     if data.session_id:
         # ── Session-scoped clear ────────────────────────────────────
@@ -121,6 +143,9 @@ def clear_all(
     # 4. Reset the shared in-memory DocumentStore
     if hasattr(request.app.state, "document_store"):
         request.app.state.document_store.reset()
+
+    # 5. Clear storage backend buckets (MinIO — no-op for local)
+    _clear_storage_buckets()
 
     return {
         "message": "All shared documents and index cleared.",

@@ -54,6 +54,34 @@ os.makedirs("backend/storage/index", exist_ok=True)
 
 
 # ------------------------------------------------------------------
+# Storage sync helpers (non-fatal — never break the upload flow)
+# ------------------------------------------------------------------
+
+def _sync_uploaded_file(save_path: str) -> None:
+    """Sync a single uploaded file to the storage backend."""
+    try:
+        from backend.services.storage_sync import sync_uploaded_file_to_storage
+        sync_uploaded_file_to_storage(save_path)
+    except Exception as exc:
+        print(
+            f"[UploadRoutes] WARNING: Storage sync failed for "
+            f"{os.path.basename(save_path)} (non-fatal): "
+            f"{type(exc).__name__}: {exc}"
+        )
+
+
+def _sync_index(index_path: str) -> None:
+    """Sync the RAG index pickle to the storage backend."""
+    try:
+        from backend.services.storage_sync import sync_index_to_storage
+        sync_index_to_storage(index_path)
+    except Exception as exc:
+        print(
+            f"[UploadRoutes] WARNING: Index storage sync failed (non-fatal): "
+            f"{type(exc).__name__}: {exc}"
+        )
+
+# ------------------------------------------------------------------
 # App-state helpers
 # ------------------------------------------------------------------
 
@@ -194,6 +222,7 @@ def upload_docs(
     # Persist FAISS+BM25 index to disk only for the shared persistent store
     if results["indexed"] and persist_to_disk:
         store.save(INDEX_PATH)
+        _sync_index(INDEX_PATH)
 
     results["total_indexed"] = len(results["indexed"])
     return results
@@ -257,8 +286,11 @@ def _process_direct_persistent(
                 "reason": f"Could not save file: {e}",
             })
             continue
+        _sync_uploaded_file(save_path)
 
         file_hash = compute_file_hash(save_path)
+
+        
 
         if file_hash in indexed_hashes:
             os.remove(save_path)
