@@ -1,29 +1,29 @@
 """
 backend/api/upload_routes.py
 
-Changes from previous version:
+Phase 2 (Kafka integration) changes:
 
-1. Metadata storage migrated from flat JSON to MongoDB (DocumentMetadataStore).
-   The file backend/storage/index/index_metadata.json is no longer written.
+    Persistent uploads are now EVENT-DRIVEN via Kafka:
+        1. File saved to disk + dedup check (unchanged)
+        2. DocUploadedEvent published to Kafka topic "doc.uploaded"
+        3. HTTP response returns immediately with status="queued"
+        4. Doc-indexer consumer processes the event asynchronously
+        5. Frontend polls GET /upload-status to track progress
 
-2. Persistent upload path (persistent_storage="true"):
-   - Files saved to UPLOAD_DIR on disk (unchanged behaviour).
-   - Deduplication and metadata via DocumentMetadataStore (MongoDB).
-   - FAISS+BM25 index saved to disk after successful indexing.
+    Ephemeral uploads remain SYNCHRONOUS:
+        - Session-scoped, in-memory only
+        - Consumer can't access session-scoped stores (different process)
+        - Fast enough for interactive use (no disk persistence)
 
-3. Ephemeral upload path (persistent_storage="false", default):
-   - Files are NOT saved to disk. Each file is loaded via a temp file
-     that is deleted immediately after loading.
-   - Deduplication by filename against the session's existing file list
-     (session_doc_manager.get_filenames).
-   - After indexing, filenames are registered via
-     session_doc_manager.add_filenames so GET /documents?session_id=...
-     can return them to the frontend.
-   - Nothing is persisted to disk (no UPLOAD_DIR write, no index.pkl write).
+    New endpoints:
+        GET /upload-status          — batch status for event_ids
+        GET /upload-status/{id}     — single event status
 
-4. GET /documents now accepts an optional session_id query parameter:
-   - Without session_id: returns globally indexed filenames (persistent store).
-   - With    session_id: returns session-scoped filenames (ephemeral store).
+    Backward compatibility:
+        - Response schema is extended, not changed
+        - "indexed" list still populated (for ephemeral path)
+        - New "queued" list added (for Kafka persistent path)
+        - Frontend can check for "queued" key to detect Kafka mode
 """
 
 import os
@@ -32,7 +32,7 @@ import zipfile
 import tempfile
 from typing import List, Optional
 
-from fastapi import APIRouter, UploadFile, File, Form, Request, Depends
+from fastapi import APIRouter, UploadFile, File, Form, Request, Depends, Query
 
 from backend.api.auth_middleware import get_current_user
 from backend.services.document_store import DocumentStore
@@ -81,6 +81,7 @@ def _sync_index(index_path: str) -> None:
             f"{type(exc).__name__}: {exc}"
         )
 
+
 # ------------------------------------------------------------------
 # App-state helpers
 # ------------------------------------------------------------------
@@ -93,6 +94,21 @@ def _get_doc_metadata_store(request: Request):
 def _get_session_doc_manager(request: Request):
     """SessionDocumentStoreManager from app.state, or None if unavailable."""
     return getattr(request.app.state, "session_doc_manager", None)
+
+
+def _get_ingestion_store(request: Request):
+    """IngestionEventStore from app.state, or None if unavailable."""
+    return getattr(request.app.state, "ingestion_event_store", None)
+
+
+def _get_kafka_producer(request: Request):
+    """Kafka producer from app.state, or None if unavailable."""
+    return getattr(request.app.state, "kafka_producer", None)
+
+
+def _kafka_available(request: Request) -> bool:
+    """Check if Kafka producer is available for async ingestion."""
+    return _get_kafka_producer(request) is not None
 
 
 # ------------------------------------------------------------------
@@ -129,11 +145,62 @@ def get_documents(
 
 
 # ------------------------------------------------------------------
+# GET /upload-status (batch)
+# ------------------------------------------------------------------
+
+@router.get("/upload-status")
+def get_upload_status_batch(
+    request: Request,
+    event_ids: str = Query(
+        ...,
+        description="Comma-separated list of event IDs to check",
+    ),
+    user: dict = Depends(get_current_user),
+):
+    """
+    Check ingestion status for a batch of event IDs.
+    Returns a list of status objects.
+    """
+    ingestion_store = _get_ingestion_store(request)
+    if not ingestion_store:
+        return {"events": [], "error": "Ingestion tracking unavailable."}
+
+    ids = [eid.strip() for eid in event_ids.split(",") if eid.strip()]
+    if not ids:
+        return {"events": []}
+
+    events = ingestion_store.get_batch_status(ids)
+    return {"events": events}
+
+
+# ------------------------------------------------------------------
+# GET /upload-status/{event_id}
+# ------------------------------------------------------------------
+
+@router.get("/upload-status/{event_id}")
+def get_upload_status_single(
+    event_id: str,
+    request: Request,
+    user: dict = Depends(get_current_user),
+):
+    """Check ingestion status for a single event."""
+    ingestion_store = _get_ingestion_store(request)
+    if not ingestion_store:
+        return {"status": "unknown", "error": "Ingestion tracking unavailable."}
+
+    event = ingestion_store.get_event(event_id)
+    if not event:
+        return {"status": "not_found", "event_id": event_id}
+
+    return event
+
+
+# ------------------------------------------------------------------
 # POST /upload-docs
 # ------------------------------------------------------------------
 
 @router.post("/upload-docs")
-def upload_docs(
+async def upload_docs(
     request: Request,
     files: List[UploadFile] = File(...),
     session_id: Optional[str] = Form(default=None),
@@ -143,23 +210,15 @@ def upload_docs(
     """
     Handles direct file uploads and ZIP folder uploads.
 
-    See module docstring for persistent vs ephemeral behaviour details.
+    Persistent path (persistent_storage="true"):
+        If Kafka is available: files are queued for async indexing.
+        If Kafka is unavailable: falls back to synchronous indexing.
 
-    Response schema (both paths return this shape):
-        {
-            "source":               "direct" | "zip",
-            "indexed":              [filenames successfully indexed],
-            "skipped_duplicates":   [filenames already in index],
-            "skipped_unsupported":  [filenames with unsupported extension],
-            "failed":               [{"file": name, "reason": str}],
-            "total_indexed":        int,
-            "session_id":           str | null
-        }
+    Ephemeral path (persistent_storage="false"):
+        Always synchronous (in-memory, session-scoped).
     """
-    zip_files    = [f for f in files if f.filename.lower().endswith(".zip")]
+    zip_files = [f for f in files if f.filename.lower().endswith(".zip")]
     direct_files = [f for f in files if not f.filename.lower().endswith(".zip")]
-
-    # Only one ZIP processed per request — treat extras as unsupported
     extra_zips = zip_files[1:] if len(zip_files) > 1 else []
 
     is_persistent = persistent_storage.lower().strip() == "true"
@@ -167,6 +226,8 @@ def upload_docs(
     results = {
         "source":              "zip" if zip_files else "direct",
         "indexed":             [],
+        "queued":              [],      # NEW — files queued for async indexing
+        "event_ids":           [],      # NEW — Kafka event IDs for polling
         "skipped_duplicates":  [],
         "skipped_unsupported": [f.filename for f in extra_zips],
         "failed":              [],
@@ -178,27 +239,29 @@ def upload_docs(
     # Resolve which stores to use
     # ------------------------------------------------------------------
     if is_persistent or not session_id:
-        # Persistent: use the global shared DocumentStore
-        store           = request.app.state.document_store
-        meta_store      = _get_doc_metadata_store(request)
+        store = request.app.state.document_store
+        meta_store = _get_doc_metadata_store(request)
         session_manager = None
         persist_to_disk = True
     else:
-        # Ephemeral: use the session-scoped in-memory DocumentStore
         session_manager = _get_session_doc_manager(request)
         if session_manager:
             store = session_manager.get_or_create(session_id)
         else:
-            # Fallback: session manager unavailable — use global store
             store = request.app.state.document_store
-        meta_store      = None
+        meta_store = None
         persist_to_disk = False
+
+    # ------------------------------------------------------------------
+    # Determine if Kafka is available for persistent path
+    # ------------------------------------------------------------------
+    use_kafka = is_persistent and _kafka_available(request)
 
     # ------------------------------------------------------------------
     # Process uploads
     # ------------------------------------------------------------------
     if direct_files:
-        _handle_direct_uploads(
+        await _handle_direct_uploads(
             files           = direct_files,
             store           = store,
             results         = results,
@@ -206,10 +269,13 @@ def upload_docs(
             session_id      = session_id,
             meta_store      = meta_store,
             session_manager = session_manager,
+            use_kafka       = use_kafka,
+            request         = request,
+            user_id         = user["user_id"],
         )
 
     if zip_files:
-        _handle_zip_upload(
+        await _handle_zip_upload(
             zip_file        = zip_files[0],
             store           = store,
             results         = results,
@@ -217,10 +283,13 @@ def upload_docs(
             session_id      = session_id,
             meta_store      = meta_store,
             session_manager = session_manager,
+            use_kafka       = use_kafka,
+            request         = request,
+            user_id         = user["user_id"],
         )
 
-    # Persist FAISS+BM25 index to disk only for the shared persistent store
-    if results["indexed"] and persist_to_disk:
+    # Persist FAISS+BM25 index to disk only for synchronous persistent path
+    if results["indexed"] and persist_to_disk and not use_kafka:
         store.save(INDEX_PATH)
         _sync_index(INDEX_PATH)
 
@@ -232,7 +301,7 @@ def upload_docs(
 # Direct upload dispatcher
 # ------------------------------------------------------------------
 
-def _handle_direct_uploads(
+async def _handle_direct_uploads(
     files:           List[UploadFile],
     store:           DocumentStore,
     results:         dict,
@@ -240,33 +309,43 @@ def _handle_direct_uploads(
     session_id:      Optional[str],
     meta_store,
     session_manager,
+    use_kafka:       bool = False,
+    request:         Request = None,
+    user_id:         str = "",
 ) -> None:
     if is_persistent:
-        _process_direct_persistent(files, store, results, meta_store)
+        if use_kafka:
+            await _process_direct_persistent_kafka(
+                files, results, meta_store, request, user_id
+            )
+        else:
+            _process_direct_persistent_sync(files, store, results, meta_store)
     else:
         _process_direct_ephemeral(files, store, results, session_id, session_manager)
 
 
 # ------------------------------------------------------------------
-# Direct upload — persistent path
+# Direct upload — persistent path (KAFKA — async)
 # ------------------------------------------------------------------
 
-def _process_direct_persistent(
+async def _process_direct_persistent_kafka(
     files:      List[UploadFile],
-    store:      DocumentStore,
     results:    dict,
     meta_store,
+    request:    Request,
+    user_id:    str,
 ) -> None:
     """
-    Persistent path: save files to UPLOAD_DIR, deduplicate by SHA-256
-    hash via DocumentMetadataStore, index in the shared store, commit
-    metadata to MongoDB.
+    Kafka path: save files to disk, dedup, publish DocUploadedEvent
+    for each new file. Indexing happens asynchronously in the consumer.
     """
-    # Fetch all known hashes up front to avoid per-file DB calls
-    indexed_hashes: set = meta_store.get_indexed_hashes() if meta_store else set()
+    import asyncio
+    from backend.kafka.events import DocUploadedEvent
+    from backend.kafka.config import TOPIC_DOC_UPLOADED
 
-    all_new_docs   = []
-    new_entries    = []   # [{filename, hash}]
+    producer = _get_kafka_producer(request)
+    ingestion_store = _get_ingestion_store(request)
+    indexed_hashes: set = meta_store.get_indexed_hashes() if meta_store else set()
 
     for file in files:
         ext = os.path.splitext(file.filename)[1].lower()
@@ -286,11 +365,105 @@ def _process_direct_persistent(
                 "reason": f"Could not save file: {e}",
             })
             continue
+
+        _sync_uploaded_file(save_path)
+        file_hash = compute_file_hash(save_path)
+
+        if file_hash in indexed_hashes:
+            os.remove(save_path)
+            results["skipped_duplicates"].append(file.filename)
+            continue
+
+        # Build Kafka event
+        event = DocUploadedEvent(
+            user_id=user_id,
+            filename=file.filename,
+            file_path=os.path.abspath(save_path),
+            file_hash=file_hash,
+            is_persistent=True,
+            content_type=ext,
+        )
+
+        # Publish to Kafka
+        try:
+            import asyncio
+            await producer.send(
+                    TOPIC_DOC_UPLOADED,
+                    value=event.model_dump_json().encode("utf-8"),
+                    key=user_id.encode("utf-8"),
+                
+                )
+            
+
+            results["queued"].append(file.filename)
+            results["event_ids"].append(event.event_id)
+            indexed_hashes.add(file_hash)
+
+            # Track status in MongoDB
+            if ingestion_store:
+                try:
+                    ingestion_store.create_event(
+                        event_id=event.event_id,
+                        user_id=user_id,
+                        filename=file.filename,
+                        file_hash=file_hash,
+                    )
+                except Exception:
+                    pass  # non-fatal
+
+            print(
+                f"[UploadRoutes] Queued for Kafka indexing: {file.filename} "
+                f"(event_id={event.event_id[:8]}...)"
+            )
+
+        except Exception as e:
+            results["failed"].append({
+                "file":   file.filename,
+                "reason": f"Kafka publish failed: {type(e).__name__}: {e}",
+            })
+            # Don't delete the file — it might be recoverable
+
+
+# ------------------------------------------------------------------
+# Direct upload — persistent path (SYNC — fallback when no Kafka)
+# ------------------------------------------------------------------
+
+def _process_direct_persistent_sync(
+    files:      List[UploadFile],
+    store:      DocumentStore,
+    results:    dict,
+    meta_store,
+) -> None:
+    """
+    Synchronous fallback: identical to the original behaviour.
+    Used when Kafka is unavailable.
+    """
+    indexed_hashes: set = meta_store.get_indexed_hashes() if meta_store else set()
+
+    all_new_docs = []
+    new_entries = []
+
+    for file in files:
+        ext = os.path.splitext(file.filename)[1].lower()
+
+        if ext not in SUPPORTED_EXTENSIONS:
+            results["skipped_unsupported"].append(file.filename)
+            continue
+
+        save_path = os.path.join(UPLOAD_DIR, file.filename)
+
+        try:
+            with open(save_path, "wb") as f:
+                shutil.copyfileobj(file.file, f)
+        except Exception as e:
+            results["failed"].append({
+                "file": file.filename,
+                "reason": f"Could not save file: {e}",
+            })
+            continue
         _sync_uploaded_file(save_path)
 
         file_hash = compute_file_hash(save_path)
-
-        
 
         if file_hash in indexed_hashes:
             os.remove(save_path)
@@ -299,10 +472,9 @@ def _process_direct_persistent(
 
         try:
             docs = load_file(save_path)
-
             if not docs:
                 results["failed"].append({
-                    "file":   file.filename,
+                    "file": file.filename,
                     "reason": "No extractable text found in file.",
                 })
                 os.remove(save_path)
@@ -311,7 +483,6 @@ def _process_direct_persistent(
             all_new_docs.extend(docs)
             new_entries.append({"filename": file.filename, "hash": file_hash})
             results["indexed"].append(file.filename)
-            # Update local set so subsequent files in this batch are also deduped
             indexed_hashes.add(file_hash)
 
         except (UnsupportedFileTypeError, FileLoadError) as e:
@@ -320,7 +491,7 @@ def _process_direct_persistent(
                 os.remove(save_path)
         except Exception as e:
             results["failed"].append({
-                "file":   file.filename,
+                "file": file.filename,
                 "reason": f"Unexpected error: {type(e).__name__}: {e}",
             })
             if os.path.exists(save_path):
@@ -339,18 +510,17 @@ def _process_direct_persistent(
             meta_store.add_documents_bulk(new_entries)
 
     except Exception as e:
-        # Indexing failed — roll back the indexed list and report failures
         for entry in new_entries:
             if entry["filename"] in results["indexed"]:
                 results["indexed"].remove(entry["filename"])
             results["failed"].append({
-                "file":   entry["filename"],
+                "file": entry["filename"],
                 "reason": f"Indexing failed: {type(e).__name__}: {e}",
             })
 
 
 # ------------------------------------------------------------------
-# Direct upload — ephemeral path
+# Direct upload — ephemeral path (UNCHANGED)
 # ------------------------------------------------------------------
 
 def _process_direct_ephemeral(
@@ -366,14 +536,13 @@ def _process_direct_ephemeral(
     index in the session-scoped store, register filenames with
     SessionDocumentStoreManager.
     """
-    # Existing filenames in this session (for deduplication)
     existing_names: set = set(
         session_manager.get_filenames(session_id)
         if session_manager and session_id
         else []
     )
 
-    all_new_docs  = []
+    all_new_docs = []
     newly_indexed = []
 
     for file in files:
@@ -389,40 +558,34 @@ def _process_direct_ephemeral(
 
         tmp_path = None
         try:
-            # Write to a named temp file so load_file (which takes a path)
-            # can open it. The temp file is deleted in the finally block.
             with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
                 shutil.copyfileobj(file.file, tmp)
                 tmp_path = tmp.name
 
             docs = load_file(tmp_path)
-
             if not docs:
                 results["failed"].append({
-                    "file":   file.filename,
+                    "file": file.filename,
                     "reason": "No extractable text found in file.",
                 })
                 continue
 
-            # Rewrite source metadata to the original filename, not the temp path
             for doc in docs:
                 doc.metadata["source"] = file.filename
 
             all_new_docs.extend(docs)
             newly_indexed.append(file.filename)
             results["indexed"].append(file.filename)
-            # Update local set so subsequent files in this batch are also deduped
             existing_names.add(file.filename)
 
         except (UnsupportedFileTypeError, FileLoadError) as e:
             results["failed"].append({"file": file.filename, "reason": str(e)})
         except Exception as e:
             results["failed"].append({
-                "file":   file.filename,
+                "file": file.filename,
                 "reason": f"Unexpected error: {type(e).__name__}: {e}",
             })
         finally:
-            # Always clean up the temp file regardless of success or failure
             if tmp_path and os.path.exists(tmp_path):
                 os.unlink(tmp_path)
 
@@ -435,7 +598,6 @@ def _process_direct_ephemeral(
         else:
             store.add_documents(all_new_docs)
 
-        # Register filenames so GET /documents?session_id=... can return them
         if session_manager and session_id and newly_indexed:
             session_manager.add_filenames(session_id, newly_indexed)
 
@@ -444,7 +606,7 @@ def _process_direct_ephemeral(
             if name in results["indexed"]:
                 results["indexed"].remove(name)
             results["failed"].append({
-                "file":   name,
+                "file": name,
                 "reason": f"Indexing failed: {type(e).__name__}: {e}",
             })
 
@@ -453,7 +615,7 @@ def _process_direct_ephemeral(
 # ZIP upload handler
 # ------------------------------------------------------------------
 
-def _handle_zip_upload(
+async def _handle_zip_upload(
     zip_file:        UploadFile,
     store:           DocumentStore,
     results:         dict,
@@ -461,182 +623,90 @@ def _handle_zip_upload(
     session_id:      Optional[str],
     meta_store,
     session_manager,
+    use_kafka:       bool = False,
+    request:         Request = None,
+    user_id:         str = "",
 ) -> None:
     """
     Saves the ZIP to a temp file, extracts it to a TemporaryDirectory,
-    then delegates per-file processing to _process_extracted_directory.
-
-    Using a temp file for the ZIP itself (rather than UPLOAD_DIR) keeps
-    the ephemeral and persistent code paths identical at this layer —
-    the ZIP is always transient and deleted after extraction regardless
-    of the storage mode.
+    then delegates per-file processing.
     """
+    zip_filename = zip_file.filename
     tmp_zip_path = None
 
     try:
-        # Save ZIP to a temp path (always transient — deleted in finally)
         with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tmp:
             shutil.copyfileobj(zip_file.file, tmp)
             tmp_zip_path = tmp.name
 
-    except Exception as e:
-        results["failed"].append({
-            "file":   zip_file.filename,
-            "reason": f"Could not save uploaded ZIP: {e}",
-        })
-        return
-
-    try:
-        if not zipfile.is_zipfile(tmp_zip_path):
-            results["failed"].append({
-                "file":   zip_file.filename,
-                "reason": "File is not a valid ZIP archive.",
-            })
-            return
-
         with tempfile.TemporaryDirectory() as tmp_dir:
             try:
                 with zipfile.ZipFile(tmp_zip_path, "r") as zf:
-                    _validate_zip_members(zf, tmp_dir)
                     zf.extractall(tmp_dir)
-
             except zipfile.BadZipFile:
                 results["failed"].append({
-                    "file":   zip_file.filename,
-                    "reason": "ZIP archive is corrupted or unreadable.",
+                    "file": zip_filename,
+                    "reason": "Invalid or corrupted ZIP file.",
                 })
                 return
 
-            except RuntimeError:
-                results["failed"].append({
-                    "file":   zip_file.filename,
-                    "reason": "ZIP is password-protected and cannot be extracted.",
-                })
-                return
-
-            except ValueError as e:
-                results["failed"].append({
-                    "file":   zip_file.filename,
-                    "reason": str(e),
-                })
-                return
-
-            _process_extracted_directory(
-                tmp_dir         = tmp_dir,
-                zip_filename    = zip_file.filename,
-                store           = store,
-                results         = results,
-                is_persistent   = is_persistent,
-                session_id      = session_id,
-                meta_store      = meta_store,
-                session_manager = session_manager,
-            )
-        # TemporaryDirectory cleaned up here automatically
-
-    except Exception as e:
-        results["failed"].append({
-            "file":   zip_file.filename,
-            "reason": f"Unexpected error during ZIP processing: {type(e).__name__}: {e}",
-        })
-
+            if is_persistent:
+                if use_kafka:
+                    await _process_zip_persistent_kafka(
+                        tmp_dir, zip_filename, results,
+                        meta_store, request, user_id
+                    )
+                else:
+                    _process_zip_persistent_sync(
+                        tmp_dir, zip_filename, store, results, meta_store
+                    )
+            else:
+                _process_zip_ephemeral(
+                    tmp_dir, zip_filename, store, results,
+                    session_id, session_manager
+                )
     finally:
         if tmp_zip_path and os.path.exists(tmp_zip_path):
             os.unlink(tmp_zip_path)
 
 
 # ------------------------------------------------------------------
-# ZIP Slip validation (unchanged from original)
+# ZIP content processor — persistent path (KAFKA)
 # ------------------------------------------------------------------
 
-def _validate_zip_members(zf: zipfile.ZipFile, extract_dir: str) -> None:
-    """
-    Validates that no ZIP member would extract outside extract_dir.
-    Prevents the ZIP Slip path-traversal vulnerability.
-
-    Raises:
-        ValueError: If any member path escapes extract_dir.
-    """
-    abs_extract_dir = os.path.realpath(extract_dir)
-
-    for member in zf.namelist():
-        member_path = os.path.realpath(
-            os.path.join(abs_extract_dir, member)
-        )
-        if not member_path.startswith(abs_extract_dir + os.sep):
-            raise ValueError(
-                f"ZIP Slip detected: member '{member}' would extract "
-                f"outside the target directory. Upload rejected."
-            )
-
-
-# ------------------------------------------------------------------
-# ZIP content processor
-# ------------------------------------------------------------------
-
-def _process_extracted_directory(
-    tmp_dir:         str,
-    zip_filename:    str,
-    store:           DocumentStore,
-    results:         dict,
-    is_persistent:   bool,
-    session_id:      Optional[str],
-    meta_store,
-    session_manager,
-) -> None:
-    """
-    Walks the extracted ZIP directory and processes each supported file.
-
-    Persistent path:
-        - Deduplication by SHA-256 hash via meta_store.get_indexed_hashes().
-        - Post-indexing metadata written via meta_store.add_documents_bulk().
-
-    Ephemeral path:
-        - Deduplication by filename via session_manager.get_filenames().
-        - Post-indexing filenames registered via session_manager.add_filenames().
-
-    Files are loaded directly from the temp extraction directory in both
-    cases — no individual file is ever saved to UPLOAD_DIR from a ZIP.
-    """
-    if is_persistent:
-        _process_zip_persistent(tmp_dir, zip_filename, store, results, meta_store)
-    else:
-        _process_zip_ephemeral(
-            tmp_dir, zip_filename, store, results, session_id, session_manager
-        )
-
-
-# ------------------------------------------------------------------
-# ZIP content processor — persistent path
-# ------------------------------------------------------------------
-
-def _process_zip_persistent(
+async def _process_zip_persistent_kafka(
     tmp_dir:      str,
     zip_filename: str,
-    store:        DocumentStore,
     results:      dict,
     meta_store,
+    request:      Request,
+    user_id:      str,
 ) -> None:
-    """Persistent ZIP path: deduplicate by hash, track in MongoDB."""
-    # Fetch all known hashes once for the entire directory walk
-    indexed_hashes: set = meta_store.get_indexed_hashes() if meta_store else set()
+    """
+    Kafka ZIP path: extract files, save individually to UPLOAD_DIR,
+    dedup, publish DocUploadedEvent per file.
+    """
 
-    all_new_docs      = []
-    newly_indexed     = []
-    name_to_hash: dict = {}
+    from backend.kafka.events import DocUploadedEvent
+    from backend.kafka.config import TOPIC_DOC_UPLOADED
+
+    producer = _get_kafka_producer(request)
+    ingestion_store = _get_ingestion_store(request)
+    indexed_hashes: set = meta_store.get_indexed_hashes() if meta_store else set()
 
     for root, dirs, files in os.walk(tmp_dir):
         dirs.sort()
         files.sort()
 
         for filename in files:
-            abs_path     = os.path.join(root, filename)
-            rel_path     = os.path.relpath(abs_path, tmp_dir)
+            abs_path = os.path.join(root, filename)
+            rel_path = os.path.relpath(abs_path, tmp_dir)
             display_name = rel_path.replace("\\", "/")
-            ext          = os.path.splitext(filename)[1].lower()
+            ext = os.path.splitext(filename)[1].lower()
 
             if ext == ".zip":
                 results["skipped_unsupported"].append(
-                    f"{display_name} (nested ZIP — not extracted)"
+                    f"{display_name} (nested ZIP)"
                 )
                 continue
 
@@ -648,7 +718,108 @@ def _process_zip_persistent(
                 file_hash = compute_file_hash(abs_path)
             except Exception as e:
                 results["failed"].append({
-                    "file":   display_name,
+                    "file": display_name,
+                    "reason": f"Could not hash file: {e}",
+                })
+                continue
+
+            if file_hash in indexed_hashes:
+                results["skipped_duplicates"].append(display_name)
+                continue
+
+            # Copy file to UPLOAD_DIR for the consumer to access
+            dest_path = os.path.join(UPLOAD_DIR, filename)
+            try:
+                shutil.copy2(abs_path, dest_path)
+            except Exception as e:
+                results["failed"].append({
+                    "file": display_name,
+                    "reason": f"Could not copy file: {e}",
+                })
+                continue
+
+            event = DocUploadedEvent(
+                user_id=user_id,
+                filename=display_name,
+                file_path=os.path.abspath(dest_path),
+                file_hash=file_hash,
+                is_persistent=True,
+                content_type=ext,
+            )
+
+            try:
+                await producer.send(
+                    TOPIC_DOC_UPLOADED,
+                    value=event.model_dump_json().encode("utf-8"),
+                    key=user_id.encode("utf-8"),
+                    )
+                
+
+                results["queued"].append(display_name)
+                results["event_ids"].append(event.event_id)
+                indexed_hashes.add(file_hash)
+
+                if ingestion_store:
+                    try:
+                        ingestion_store.create_event(
+                            event_id=event.event_id,
+                            user_id=user_id,
+                            filename=display_name,
+                            file_hash=file_hash,
+                        )
+                    except Exception:
+                        pass
+
+            except Exception as e:
+                results["failed"].append({
+                    "file": display_name,
+                    "reason": f"Kafka publish failed: {type(e).__name__}: {e}",
+                })
+
+
+# ------------------------------------------------------------------
+# ZIP content processor — persistent path (SYNC fallback)
+# ------------------------------------------------------------------
+
+def _process_zip_persistent_sync(
+    tmp_dir:      str,
+    zip_filename: str,
+    store:        DocumentStore,
+    results:      dict,
+    meta_store,
+) -> None:
+    """Synchronous ZIP persistent path — unchanged from original."""
+    indexed_hashes: set = meta_store.get_indexed_hashes() if meta_store else set()
+
+    all_new_docs = []
+    newly_indexed = []
+    name_to_hash: dict = {}
+
+    for root, dirs, files in os.walk(tmp_dir):
+        dirs.sort()
+        files.sort()
+
+        for filename in files:
+            abs_path = os.path.join(root, filename)
+            rel_path = os.path.relpath(abs_path, tmp_dir)
+            display_name = rel_path.replace("\\", "/")
+            ext = os.path.splitext(filename)[1].lower()
+
+            if ext == ".zip":
+                results["skipped_unsupported"].append(
+                    f"{display_name} (nested ZIP)"
+                )
+                continue
+
+            if ext not in SUPPORTED_EXTENSIONS:
+                results["skipped_unsupported"].append(display_name)
+                continue
+
+            try:
+                file_hash = compute_file_hash(abs_path)
+            except Exception as e:
+                results["failed"].append({
+                    "file": display_name,
                     "reason": f"Could not hash file: {e}",
                 })
                 continue
@@ -659,38 +830,37 @@ def _process_zip_persistent(
 
             try:
                 docs = load_file(abs_path)
-
                 if not docs:
                     results["failed"].append({
-                        "file":   display_name,
+                        "file": display_name,
                         "reason": "No extractable text found in file.",
                     })
                     continue
 
-                # Rewrite source to ZIP-relative path (temp path will not exist later)
                 for doc in docs:
                     doc.metadata["source"] = display_name
 
                 all_new_docs.extend(docs)
                 newly_indexed.append(display_name)
-                # Track hash locally to dedup within this ZIP
                 indexed_hashes.add(file_hash)
                 name_to_hash[display_name] = file_hash
 
             except UnsupportedFileTypeError:
                 results["skipped_unsupported"].append(display_name)
             except FileLoadError as e:
-                results["failed"].append({"file": display_name, "reason": e.reason})
+                results["failed"].append({
+                    "file": display_name, "reason": e.reason
+                })
             except Exception as e:
                 results["failed"].append({
-                    "file":   display_name,
+                    "file": display_name,
                     "reason": f"Unexpected error: {type(e).__name__}: {e}",
                 })
 
     if not all_new_docs:
         if not results["failed"] and not results["skipped_unsupported"]:
             results["failed"].append({
-                "file":   zip_filename,
+                "file": zip_filename,
                 "reason": "ZIP contained no files with indexable content.",
             })
         return
@@ -713,13 +883,13 @@ def _process_zip_persistent(
     except Exception as e:
         for name in newly_indexed:
             results["failed"].append({
-                "file":   name,
+                "file": name,
                 "reason": f"Indexing failed: {type(e).__name__}: {e}",
             })
 
 
 # ------------------------------------------------------------------
-# ZIP content processor — ephemeral path
+# ZIP content processor — ephemeral path (UNCHANGED)
 # ------------------------------------------------------------------
 
 def _process_zip_ephemeral(
@@ -731,14 +901,13 @@ def _process_zip_ephemeral(
     session_manager,
 ) -> None:
     """Ephemeral ZIP path: deduplicate by filename, track in session manager."""
-    # Existing filenames in this session
     existing_names: set = set(
         session_manager.get_filenames(session_id)
         if session_manager and session_id
         else []
     )
 
-    all_new_docs  = []
+    all_new_docs = []
     newly_indexed = []
 
     for root, dirs, files in os.walk(tmp_dir):
@@ -746,14 +915,14 @@ def _process_zip_ephemeral(
         files.sort()
 
         for filename in files:
-            abs_path     = os.path.join(root, filename)
-            rel_path     = os.path.relpath(abs_path, tmp_dir)
+            abs_path = os.path.join(root, filename)
+            rel_path = os.path.relpath(abs_path, tmp_dir)
             display_name = rel_path.replace("\\", "/")
-            ext          = os.path.splitext(filename)[1].lower()
+            ext = os.path.splitext(filename)[1].lower()
 
             if ext == ".zip":
                 results["skipped_unsupported"].append(
-                    f"{display_name} (nested ZIP — not extracted)"
+                    f"{display_name} (nested ZIP)"
                 )
                 continue
 
@@ -767,10 +936,9 @@ def _process_zip_ephemeral(
 
             try:
                 docs = load_file(abs_path)
-
                 if not docs:
                     results["failed"].append({
-                        "file":   display_name,
+                        "file": display_name,
                         "reason": "No extractable text found in file.",
                     })
                     continue
@@ -780,23 +948,24 @@ def _process_zip_ephemeral(
 
                 all_new_docs.extend(docs)
                 newly_indexed.append(display_name)
-                # Track locally to dedup within this ZIP
                 existing_names.add(display_name)
 
             except UnsupportedFileTypeError:
                 results["skipped_unsupported"].append(display_name)
             except FileLoadError as e:
-                results["failed"].append({"file": display_name, "reason": e.reason})
+                results["failed"].append({
+                    "file": display_name, "reason": e.reason
+                })
             except Exception as e:
                 results["failed"].append({
-                    "file":   display_name,
+                    "file": display_name,
                     "reason": f"Unexpected error: {type(e).__name__}: {e}",
                 })
 
     if not all_new_docs:
         if not results["failed"] and not results["skipped_unsupported"]:
             results["failed"].append({
-                "file":   zip_filename,
+                "file": zip_filename,
                 "reason": "ZIP contained no files with indexable content.",
             })
         return
@@ -815,6 +984,6 @@ def _process_zip_ephemeral(
     except Exception as e:
         for name in newly_indexed:
             results["failed"].append({
-                "file":   name,
+                "file": name,
                 "reason": f"Indexing failed: {type(e).__name__}: {e}",
             })

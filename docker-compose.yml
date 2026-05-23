@@ -122,6 +122,50 @@ services:
       kafka:
         condition: service_healthy    
 
+  # ── Doc Indexer (Kafka Consumer Worker) ─────────────────────
+  # Consumes doc.uploaded events from Kafka and indexes documents
+  # into the shared FAISS+BM25 store asynchronously.
+  #
+  # Uses the backend image — same codebase, different entry point.
+  # Shares the same storage volumes so it can read uploaded files
+  # and write the updated index.pkl.
+  #
+  # Logs: docker compose logs -f doc-indexer
+  doc-indexer:
+    image: agenticai-backend:latest
+    container_name: drdo-doc-indexer
+    restart: unless-stopped
+    command: python -m backend.kafka.consumers.startup
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - KAFKA_ENABLED=true
+      - MONGODB_URI=mongodb://mongo:27017
+      - MONGODB_DB=agentic_framework
+      - PYTHONUNBUFFERED=1
+      - PYTHONPATH=/app
+      # Embedding model — must match what the backend uses
+      - HF_HOME=/app/.cache/huggingface
+      - SENTENCE_TRANSFORMERS_HOME=/app/.cache/huggingface
+      - TRANSFORMERS_CACHE=/app/.cache/huggingface
+
+      # MinIO — needed for storage sync
+      - STORAGE_BACKEND=${STORAGE_BACKEND:-local}
+      - MINIO_ENDPOINT=minio:9000
+      - MINIO_ACCESS_KEY=${MINIO_ACCESS_KEY:-minioadmin}
+      - MINIO_SECRET_KEY=${MINIO_SECRET_KEY:-minioadmin}
+      - MINIO_SECURE=false
+    volumes:
+      # Shared uploads dir — consumer reads files saved by backend
+      - ./backend/storage/uploads:/app/backend/storage/uploads
+      # Shared index dir — consumer writes updated index.pkl
+      - ./backend/storage/index:/app/backend/storage/index
+      # Pre-downloaded embedding model
+      - ./offline_models/huggingface:/app/.cache/huggingface
+    depends_on:
+      kafka:
+        condition: service_healthy
+      mongo:
+        condition: service_started
 
   # ── Backend (FastAPI — Main Service) ────────────────────────
   backend:

@@ -78,11 +78,11 @@ async def start_producer() -> None:
         _producer = AIOKafkaProducer(
             bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
             acks=PRODUCER_ACKS,
-            retries=PRODUCER_RETRIES,
+            
             linger_ms=PRODUCER_LINGER_MS,
             max_request_size=PRODUCER_MAX_REQUEST_SIZE,
-            # Retry backoff — wait 100ms between retries
-            retry_backoff_ms=100,
+            
+        
             # Request timeout — fail fast if broker is unresponsive
             request_timeout_ms=10000,
             # Metadata refresh — detect new brokers/partitions

@@ -60,6 +60,8 @@ from backend.kafka.producer import start_producer, stop_producer, get_producer
 from backend.kafka.health import check_kafka_health
 from backend.kafka.config import KAFKA_ENABLED
 
+from backend.db.ingestion_event_store import IngestionEventStore
+
 INDEX_PATH = "backend/storage/index/index.pkl"
 
 # Shared workspace directories
@@ -191,7 +193,7 @@ def _ping_ollama() -> None:
 # ------------------------------------------------------------------
 
 @app.on_event("startup")
-def startup_event():
+async def startup_event():
 
     # Step 1 — Non-fatal LLM connectivity check
     _ping_ollama()
@@ -263,6 +265,18 @@ def startup_event():
                 "Analysis features will be unavailable this session."
             )
 
+    # Step 5c — Ingestion event store (Kafka document tracking)
+    app.state.ingestion_event_store = None
+    if mongodb.db is not None:
+        try:
+            app.state.ingestion_event_store = IngestionEventStore(mongodb.db)
+            print("[IngestionEventStore] Ingestion tracking initialised.")
+        except Exception as exc:
+            print(
+                f"[IngestionEventStore] WARNING: Could not initialise: "
+                f"{type(exc).__name__}: {exc}. "
+                "Upload status tracking will be unavailable."
+            )
     # Step 6 — Document metadata store
     app.state.doc_metadata_store = None
     if mongodb.db is not None:
@@ -328,12 +342,7 @@ def startup_event():
     app.state.kafka_producer = None
     if KAFKA_ENABLED:
         try:
-            import asyncio
-            # start_producer() is async — we need to run it in the event loop.
-            # FastAPI's on_event("startup") runs in the event loop, but the
-            # function itself is sync. Use asyncio to bridge this.
-            loop = asyncio.get_event_loop()
-            loop.run_until_complete(start_producer())
+            await start_producer()
             app.state.kafka_producer = get_producer()
             if app.state.kafka_producer:
                 print("[Kafka] Producer started successfully.")
@@ -362,6 +371,7 @@ def startup_event():
     print(f"  Doc metadata store:   {'active' if app.state.doc_metadata_store else 'unavailable'}")
     print(f"  Session doc manager:  active")
     print(f"  Kafka producer:       {'active' if app.state.kafka_producer else 'unavailable'}")
+    print(f"  Ingestion tracking:   {'active' if app.state.ingestion_event_store else 'unavailable'}")
     print(f"  CORS origins:         {_cors_origins}")
     print("=" * 60 + "\n")
 
@@ -426,4 +436,5 @@ def health_check():
             ),
             "kafka_producer":        getattr(app.state, "kafka_producer", None) is not None,
             "kafka_enabled":         KAFKA_ENABLED,
+            "ingestion_tracking":    getattr(app.state, "ingestion_event_store", None) is not None,
         }

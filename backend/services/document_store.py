@@ -59,6 +59,10 @@ class DocumentStore:
         # BM25 components (explicit, not via LangChain)
         self.bm25 = None
         self.bm25_documents = []
+        # Track the mtime of the index file we last loaded from.
+        # Used by reload_if_changed() to detect when the Kafka
+        # doc-indexer consumer has written a newer index.
+        self._index_mtime: float = 0.0
 
     def add_documents(self, new_documents):
         """
@@ -173,7 +177,7 @@ class DocumentStore:
 
     @classmethod
     def load(cls, path: str):
-        """Unchanged from original."""
+        """Load index from disk. Now also tracks file mtime."""
         with open(path, "rb") as f:
             data = pickle.load(f)
 
@@ -181,8 +185,50 @@ class DocumentStore:
         store.vector_store = data["vector_store"]
         store.bm25 = data["bm25"]
         store.bm25_documents = data["bm25_documents"]
+        store._index_mtime = os.path.getmtime(path)
         return store
 
+    def reload_if_changed(self, path: str) -> bool:
+        """
+        Reload the index from disk if the file has been modified since
+        the last load.
+
+        Called lazily by LocalRetrieverNode before each retrieval.
+        When the Kafka doc-indexer consumer writes an updated index.pkl,
+        the next chat query will pick up the new index automatically.
+
+        Returns True if the index was reloaded, False if no change.
+        """
+        if not os.path.exists(path):
+            return False
+
+        current_mtime = os.path.getmtime(path)
+
+        if current_mtime <= self._index_mtime:
+            return False  # No change
+
+        try:
+            import pickle
+            with open(path, "rb") as f:
+                data = pickle.load(f)
+
+            self.vector_store = data["vector_store"]
+            self.bm25 = data["bm25"]
+            self.bm25_documents = data["bm25_documents"]
+            self._index_mtime = current_mtime
+
+            print(
+                f"[DocumentStore] Index reloaded from {path} "
+                f"(mtime={current_mtime:.0f})"
+            )
+            return True
+
+        except Exception as e:
+            print(
+                f"[DocumentStore] WARNING: Failed to reload index: "
+                f"{type(e).__name__}: {e}"
+            )
+            return False
     # ------------------------------------------------------------------
     # Hybrid Retrieval — Unchanged
     # ------------------------------------------------------------------

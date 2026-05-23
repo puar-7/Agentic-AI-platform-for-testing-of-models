@@ -54,6 +54,7 @@ RAG_CHUNKS_RETURNED = Gauge(
     labelnames=["store_type"],
 )
 
+INDEX_PATH = "backend/storage/index/index.pkl"
 
 class LocalRetrieverNode:
     """
@@ -130,6 +131,12 @@ class LocalRetrieverNode:
             if not state.is_persistent and state.session_id
             else "shared"
         )
+        # Check if the Kafka doc-indexer consumer has written a newer
+        # index to disk. If so, reload it into memory. This is a
+        # no-op if the index hasn't changed (compares file mtime).
+        if store_label == "shared" and hasattr(store, "reload_if_changed"):
+            store.reload_if_changed(INDEX_PATH)
+            
         print(
             f"[LocalRetrieverNode] store={store_label} "
             f"query={state.user_message[:80]!r}"
