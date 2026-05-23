@@ -55,6 +55,10 @@ from backend.graph.unified_graph               import UnifiedGraph
 
 from prometheus_fastapi_instrumentator import Instrumentator
 import os
+# --- Kafka imports ---
+from backend.kafka.producer import start_producer, stop_producer, get_producer
+from backend.kafka.health import check_kafka_health
+from backend.kafka.config import KAFKA_ENABLED
 
 INDEX_PATH = "backend/storage/index/index.pkl"
 
@@ -320,6 +324,30 @@ def startup_event():
     os.makedirs(SHARED_OUTPUTS_DIR, exist_ok=True)
     os.makedirs(JOBS_DIR, exist_ok=True)
 
+    # Step 11 — Kafka producer (async — must be awaited)
+    app.state.kafka_producer = None
+    if KAFKA_ENABLED:
+        try:
+            import asyncio
+            # start_producer() is async — we need to run it in the event loop.
+            # FastAPI's on_event("startup") runs in the event loop, but the
+            # function itself is sync. Use asyncio to bridge this.
+            loop = asyncio.get_event_loop()
+            loop.run_until_complete(start_producer())
+            app.state.kafka_producer = get_producer()
+            if app.state.kafka_producer:
+                print("[Kafka] Producer started successfully.")
+            else:
+                print("[Kafka] Producer unavailable — events will not be published.")
+        except Exception as exc:
+            print(
+                f"[Kafka] WARNING: Could not start producer: "
+                f"{type(exc).__name__}: {exc}. "
+                "System will continue without Kafka."
+            )
+    else:
+        print("[Kafka] Disabled (KAFKA_ENABLED=false). Skipping producer startup.")
+
     # Startup summary
     print("\n" + "=" * 60)
     print("  Agentic Framework Backend — Startup Complete")
@@ -333,6 +361,7 @@ def startup_event():
     print(f"  Plugin registry:      {'active' if plugin_store else 'unavailable'}")
     print(f"  Doc metadata store:   {'active' if app.state.doc_metadata_store else 'unavailable'}")
     print(f"  Session doc manager:  active")
+    print(f"  Kafka producer:       {'active' if app.state.kafka_producer else 'unavailable'}")
     print(f"  CORS origins:         {_cors_origins}")
     print("=" * 60 + "\n")
 
@@ -367,22 +396,34 @@ app.include_router(analysis_router,          prefix="/analysis", tags=["Analysis
 
 @app.on_event("shutdown")
 def shutdown_event():
-    mongodb.close()
+        # Kafka producer shutdown
+        if KAFKA_ENABLED and get_producer() is not None:
+            import asyncio
+            try:
+                loop = asyncio.get_event_loop()
+                loop.run_until_complete(stop_producer())
+                print("[Kafka] Producer stopped.")
+            except Exception as exc:
+                print(f"[Kafka] Producer shutdown error: {exc}")
+
+        mongodb.close()
 
 
 @app.get("/health")
 def health_check():
-    session_doc_manager = getattr(app.state, "session_doc_manager", None)
-    return {
-        "status":                "ok",
-        "user_store":            app.state.user_store is not None,
-        "chat_store":            app.state.chat_store is not None,
-        "plugin_registry":       app.state.plugin_store is not None,
-        "storage_backend": type(app.state.storage).__name__,
-        "doc_metadata_store":    app.state.doc_metadata_store is not None,
-        "active_session_stores": (
-            session_doc_manager.active_count()
-            if session_doc_manager
-            else 0
-        ),
-    }
+        session_doc_manager = getattr(app.state, "session_doc_manager", None)
+        return {
+            "status":                "ok",
+            "user_store":            app.state.user_store is not None,
+            "chat_store":            app.state.chat_store is not None,
+            "plugin_registry":       app.state.plugin_store is not None,
+            "storage_backend":       type(app.state.storage).__name__,
+            "doc_metadata_store":    app.state.doc_metadata_store is not None,
+            "active_session_stores": (
+                session_doc_manager.active_count()
+                if session_doc_manager
+                else 0
+            ),
+            "kafka_producer":        getattr(app.state, "kafka_producer", None) is not None,
+            "kafka_enabled":         KAFKA_ENABLED,
+        }

@@ -32,3 +32,11 @@ bcrypt<4.1.0
 
 prometheus-fastapi-instrumentator>=6.0.0
 minio>=7.2.0
+
+# ------------------------------------------------------------------
+# Kafka — async producer/consumer for event-driven pipelines
+# ------------------------------------------------------------------
+# aiokafka is a pure-Python async Kafka client. No C dependencies
+# (unlike confluent-kafka which requires librdkafka), so no
+# Dockerfile changes needed. Works natively with FastAPI's async loop.
+aiokafka>=0.10.0

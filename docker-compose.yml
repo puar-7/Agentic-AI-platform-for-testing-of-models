@@ -64,6 +64,64 @@ services:
       timeout: 5s
       retries: 5
 
+  # ── Kafka (Event Streaming — KRaft mode, no Zookeeper) ──────
+  # Single-node Kafka in KRaft mode (self-managed metadata).
+  # No Zookeeper needed — simpler deployment, fewer containers.
+  # Used for: document ingestion events, query audit trail,
+  #           workflow lifecycle notifications.
+  # Kafka UI dashboard: http://localhost:8082
+  kafka:
+    image: apache/kafka:3.7.0
+    container_name: drdo-kafka
+    restart: unless-stopped
+    ports:
+      - "9092:9092"
+    environment:
+      # KRaft mode — Kafka manages its own metadata
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      # Listeners: PLAINTEXT for client traffic, CONTROLLER for raft
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      # Single-node cluster — replication factor must be 1
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      # Retention defaults — overridden per-topic by topics.py
+      KAFKA_LOG_RETENTION_HOURS: 168
+      # Disable auto-creation — topics are created explicitly via topics.py
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list > /dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+
+  # ── Kafka UI (Topic Browser & Consumer Monitoring) ──────────
+  # Web-based dashboard for inspecting topics, messages, consumer
+  # groups, and lag.  Purely optional — remove for production.
+  # Dashboard at http://localhost:8082
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: drdo-kafka-ui
+    restart: unless-stopped
+    ports:
+      - "8082:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: drdo-local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+    depends_on:
+      kafka:
+        condition: service_healthy    
+
 
   # ── Backend (FastAPI — Main Service) ────────────────────────
   backend:
@@ -93,6 +151,10 @@ services:
       - VLLM_BASE_URL=${VLLM_BASE_URL:-http://vllm:8000/v1}
       - VLLM_MODEL=${VLLM_MODEL:-meta-llama/Meta-Llama-3-8B-Instruct}
       - VLLM_API_KEY=${VLLM_API_KEY:-}
+
+      # Kafka
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - KAFKA_ENABLED=true
     volumes:
       - ./offline_models/huggingface:/app/.cache/huggingface
       - ./backend/storage/uploads:/app/backend/storage/uploads
@@ -106,6 +168,8 @@ services:
         condition: service_started
       redis:
         condition: service_healthy
+      kafka:
+        condition: service_healthy  
 
 
   # ── Black-Box Service (FastAPI + MCP) ───────────────────────
@@ -450,3 +514,6 @@ volumes:
 
   vllm_cache:
     name: drdo_vllm_cache  
+
+  kafka_data:
+    name: drdo_kafka_data  
