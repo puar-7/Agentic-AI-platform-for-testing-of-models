@@ -37,18 +37,19 @@ async def run_consumers():
         return
 
     from backend.kafka.consumers.doc_indexer import DocIndexerConsumer
+    from backend.kafka.consumers.query_audit_consumer import QueryAuditConsumer
 
     # Instantiate consumers
     doc_indexer = DocIndexerConsumer()
+    query_audit = QueryAuditConsumer()
 
     # Register shutdown handlers
     loop = asyncio.get_event_loop()
-    shutdown_event = asyncio.Event()
 
     def _signal_handler():
         logger.info("[ConsumerStartup] Shutdown signal received.")
         doc_indexer.stop()
-        shutdown_event.set()
+        query_audit.stop()
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
@@ -59,10 +60,12 @@ async def run_consumers():
 
     # Start consumers as concurrent tasks
     logger.info("[ConsumerStartup] Starting Kafka consumers...")
-    logger.info("  • DocIndexerConsumer → doc.uploaded")
+    logger.info("  • DocIndexerConsumer  → doc.uploaded")
+    logger.info("  • QueryAuditConsumer  → query.audit")
 
     tasks = [
         asyncio.create_task(doc_indexer.run()),
+        asyncio.create_task(query_audit.run()),
     ]
 
     # Wait for shutdown or task completion

@@ -3,30 +3,33 @@ backend/api/chat_routes.py
 
 Chat endpoint with multi-user support.
 
+Phase 2 (Kafka) addition:
+    After every chat query completes, a QueryAuditEvent is published
+    to the "query.audit" Kafka topic. This is fire-and-forget — if
+    Kafka is down, the chat still works normally. The audit consumer
+    persists events to MongoDB for analytics dashboards.
+
 Changes from previous version:
-    - The app.state.document_store mutation block has been removed entirely.
-      This eliminates the async race condition where awaiting unified_graph.run()
-      yielded control to the event loop while global state was temporarily
-      corrupted with a different user's session store.
-
-    - session_id, user_id, and is_persistent are now passed directly into
-      GraphState before invoking the graph. LocalRetrieverNode reads these
-      fields from the immutable state object and resolves the correct
-      DocumentStore internally — no route-layer hacks needed.
-
-    - The session_doc_manager retrieval from app.state is no longer needed
-      here and has been removed.
+    - Added time tracking around unified_graph.run()
+    - Added Kafka audit event publishing after response is built
+    - Import of publish_event, QueryAuditEvent, TOPIC_QUERY_AUDIT
 
 Endpoint:
     POST /chat/ — send a message and receive an AI response
 """
 
+import time
 from fastapi import APIRouter, Request, Depends
 from pydantic import BaseModel, Field
 from typing import List, Dict, Optional
 
 from backend.graph.state import GraphState
 from backend.api.auth_middleware import get_current_user
+
+# Kafka imports — used for query audit trail
+from backend.kafka.producer import publish_event
+from backend.kafka.events import QueryAuditEvent
+from backend.kafka.config import TOPIC_QUERY_AUDIT
 
 router = APIRouter()
 
@@ -105,8 +108,6 @@ async def chat(
     # ------------------------------------------------------------------
     # Determine storage mode from session config
     # ------------------------------------------------------------------
-    # is_persistent=True  → LocalRetrieverNode will use the shared global store
-    # is_persistent=False → LocalRetrieverNode will use the session-scoped store
     is_persistent = True
     if session and not session.get("persistent_storage", False):
         is_persistent = False
@@ -119,12 +120,7 @@ async def chat(
         llm_provider = session.get("model")
 
     # ------------------------------------------------------------------
-    # Run the graph
-    #
-    # Session context (session_id, user_id, is_persistent) is passed
-    # through GraphState. LocalRetrieverNode reads these fields and
-    # resolves the correct DocumentStore itself — no app.state mutation
-    # is needed and no race condition is possible.
+    # Run the graph (with latency tracking for audit)
     # ------------------------------------------------------------------
     state = GraphState(
         mode="chat",
@@ -136,7 +132,9 @@ async def chat(
         is_persistent=is_persistent,
     )
 
+    start_time = time.monotonic()
     final_state = await unified_graph.run(state)
+    elapsed_ms = int((time.monotonic() - start_time) * 1000)
 
     # ------------------------------------------------------------------
     # Build sources list
@@ -159,6 +157,30 @@ async def chat(
             content=final_state.chat_response or "",
             sources=sources,
         )
+
+    # ------------------------------------------------------------------
+    # Publish query audit event to Kafka (fire-and-forget)
+    #
+    # This never blocks or fails the chat response. If Kafka is down,
+    # publish_event returns False silently.
+    # ------------------------------------------------------------------
+    try:
+        audit_event = QueryAuditEvent(
+            user_id=user_id,
+            session_id=session_id,
+            query_text=request.query,
+            doc_count=len(final_state.retrieved_docs or []),
+            llm_provider=llm_provider or "default",
+            latency_ms=elapsed_ms,
+            has_context=bool(final_state.retrieved_docs),
+        )
+        await publish_event(
+            TOPIC_QUERY_AUDIT,
+            audit_event,
+            key=user_id,
+        )
+    except Exception:
+        pass  # Never let audit fail the chat response
 
     return {
         "answer":     final_state.chat_response,
