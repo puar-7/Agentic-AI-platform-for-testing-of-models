@@ -71,4 +71,6 @@ backend/storage/index/
 
 # Ignore Word documents and temporary Word files
 *.docx
-~$*.docxoffline_models/
+~$*.docx
+
+offline_models/
