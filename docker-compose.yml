@@ -34,6 +34,8 @@
 
 services:
 
+
+  
   # ── MongoDB ──────────────────────────────────────────────────
   mongo:
     image: mongo:7
@@ -240,7 +242,19 @@ services:
       redis:
         condition: service_healthy
 
-
+  # ── React Frontend (port 3000) ───────────────────────────────
+  frontend-react:
+    build:
+      context: .
+      dockerfile: Dockerfile.react
+      args:
+        VITE_BACKEND_URL: ${VITE_BACKEND_URL:-http://localhost:8000}
+    container_name: drdo-frontend-react
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
   # ── Celery Worker ────────────────────────────────────────────
   # Uses the SAME image as blackbox — it runs the same ML pipeline code.
   # Only the entrypoint (command) differs.
@@ -401,7 +415,7 @@ services:
     container_name: drdo-grafana
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "3001:3000"
     environment:
       - GF_SECURITY_ADMIN_USER=admin
       - GF_SECURITY_ADMIN_PASSWORD=admin
