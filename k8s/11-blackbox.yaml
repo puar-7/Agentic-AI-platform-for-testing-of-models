@@ -1,0 +1,85 @@
+# =============================================================
+# 11-blackbox.yaml  —  FastAPI + MCP black-box / XAI compute service
+#
+# Called BY backend over a long-lived SSE stream via the in-cluster
+# Service name `blackbox`. Keep replicas=1: SSE has no session
+# affinity here, and the heavy torch image means one replica per
+# node is the right default.
+#
+# The NodePort (30801) exists ONLY so the external Prometheus can
+# scrape /metrics; in-cluster traffic uses the ClusterIP.
+# =============================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: blackbox
+  namespace: agentic
+  labels: { app: blackbox }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: blackbox }
+  template:
+    metadata:
+      labels: { app: blackbox }
+    spec:
+      hostAliases:
+        - ip: "192.168.65.254"
+          hostnames:
+            - redis
+            - minio
+            - host.docker.internal
+      containers:
+        - name: blackbox
+          image: agenticai-blackbox:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8001
+              name: http
+          envFrom:
+            - configMapRef: { name: agentic-config }
+            - secretRef:    { name: agentic-secret }
+          resources:
+            requests: { cpu: "500m", memory: "1Gi" }
+            limits:   { cpu: "4",    memory: "6Gi" }   # ResNet-50 + FaceNet + torch
+          # ResNet-50 + FaceNet weights load at startup (heaviest image)
+          # → allow up to ~10 min.
+          startupProbe:
+            httpGet: { path: /metrics, port: 8001 }
+            periodSeconds: 10
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: { path: /metrics, port: 8001 }
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: { path: /metrics, port: 8001 }
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            - { name: torch-cache,      mountPath: /app/.cache/torch, readOnly: true }
+            - { name: shared-workspace, mountPath: /app/backend/storage/shared_workspace }
+            - { name: reports,          mountPath: /app/backend/storage/reports }
+      volumes:
+        - name: torch-cache
+          hostPath: { path: /run/desktop/mnt/host/c/Users/puar4/Downloads/Agentic AI/offline_models/torch, type: Directory }
+        - name: shared-workspace
+          hostPath: { path: /run/desktop/mnt/host/c/Users/puar4/Downloads/Agentic AI/backend/storage/shared_workspace, type: DirectoryOrCreate }
+        - name: reports
+          hostPath: { path: /run/desktop/mnt/host/c/Users/puar4/Downloads/Agentic AI/backend/storage/reports, type: DirectoryOrCreate }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: blackbox          # MUST stay "blackbox" → backend's BLACK_BOX_MCP_URL
+  namespace: agentic
+  labels: { app: blackbox }
+spec:
+  type: NodePort
+  selector: { app: blackbox }
+  ports:
+    - name: http
+      port: 8001
+      targetPort: 8001
+      nodePort: 30801

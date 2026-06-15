@@ -1,17 +1,26 @@
 # =============================================================
 # Prometheus Configuration — Agentic AI Framework
 #
-# Scrape targets:
-#   - Backend FastAPI   (drdo-backend:8000/metrics)
-#   - Blackbox FastAPI  (drdo-blackbox:8001/metrics)
-#   - cAdvisor          (cadvisor:8080/metrics)  — container stats
-#   - Redis Exporter    (redis-exporter:9121/metrics)  — Redis stats
-#   - MongoDB Exporter  (mongodb-exporter:9216/metrics) — MongoDB stats
-#   - Prometheus itself (localhost:9090/metrics)  — self-monitoring
+# DUAL-MODE: this single file works for BOTH deployment modes.
+#   - Pure Docker Compose: the *-compose targets are UP, the
+#     *-k8s targets are DOWN (shown red in /targets — expected).
+#   - k3s + Compose monitoring: the *-k8s NodePort targets are UP,
+#     the Compose backend/blackbox targets are DOWN (not running).
+# Prometheus tolerates down targets, so no edit is needed to switch.
 #
-# All targets use Docker Compose service names for DNS resolution.
-# Scrape interval: 15s (Prometheus default, good balance of
-# granularity vs storage for a development/research system).
+# Scrape targets:
+#   - Backend FastAPI    (Compose: drdo-backend:8000 | k8s: :30800)
+#   - Blackbox FastAPI   (Compose: drdo-blackbox:8001 | k8s: :30801)
+#   - cAdvisor (Compose) (cadvisor:8080)          — Compose containers
+#   - cAdvisor (k8s)     (host.docker.internal:30808) — k3s pods
+#   - Redis Exporter     (redis-exporter:9121)
+#   - MongoDB Exporter   (mongodb-exporter:9216)
+#   - MinIO              (minio:9000)
+#   - Prometheus itself  (localhost:9090)
+#
+# REQUIREMENT for the k8s NodePort targets to resolve: the prometheus
+# service in docker-compose.yml must have
+#   extra_hosts: ["host.docker.internal:host-gateway"]
 # =============================================================
 
 global:
@@ -26,43 +35,58 @@ scrape_configs:
       - targets: ["localhost:9090"]
 
   # ── Backend FastAPI (port 8000) ────────────────────────────
-  # Metrics exposed by prometheus-fastapi-instrumentator:
-  #   http_requests_total, http_request_duration_seconds,
-  #   http_requests_in_progress
-  # Custom application metrics (added via prometheus_client):
-  #   llm_inference_duration_seconds, rag_retrieval_duration_seconds,
-  #   rag_chunks_returned
+  # Metrics: http_requests_total, http_request_duration_seconds,
+  #   http_requests_in_progress, llm_inference_duration_seconds,
+  #   rag_retrieval_duration_seconds, rag_chunks_returned
   - job_name: "backend"
     static_configs:
+      # Compose-mode target — UP when running pure Docker Compose.
       - targets: ["drdo-backend:8000"]
         labels:
           service: "backend"
           component: "fastapi"
+          mode: "compose"
+      # k8s-mode target — UP when backend runs in k3s (NodePort 30800).
+      - targets: ["host.docker.internal:30800"]
+        labels:
+          service: "backend"
+          component: "fastapi"
+          mode: "k8s"
 
   # ── Blackbox FastAPI + MCP (port 8001) ─────────────────────
-  # Same metrics as backend. MCP SSE sub-app is not instrumented
-  # (its traffic is tracked indirectly via Celery task lifecycle).
   - job_name: "blackbox"
     static_configs:
       - targets: ["drdo-blackbox:8001"]
         labels:
           service: "blackbox"
           component: "fastapi"
+          mode: "compose"
+      - targets: ["host.docker.internal:30801"]
+        labels:
+          service: "blackbox"
+          component: "fastapi"
+          mode: "k8s"
 
-  # ── cAdvisor — Docker container metrics ────────────────────
-  # Exposes per-container CPU, memory, network, disk I/O.
-  # Metric names: container_cpu_usage_seconds_total,
-  #   container_memory_usage_bytes, container_network_*
+  # ── cAdvisor — Docker (Compose) container metrics ──────────
+  # Covers the services still in Compose (mongo, redis, kafka,
+  # minio, monitoring, flower, doc-indexer).
   - job_name: "cadvisor"
     static_configs:
       - targets: ["cadvisor:8080"]
         labels:
           component: "docker"
 
+  # ── cAdvisor — k8s pod container metrics (DaemonSet) ───────
+  # Covers backend/blackbox/celery-worker/frontend-react pods.
+  # Metric labels differ from Compose (pod/container labels instead
+  # of name="drdo-*"); add matching Grafana panels as needed.
+  - job_name: "cadvisor-k8s"
+    static_configs:
+      - targets: ["host.docker.internal:30808"]
+        labels:
+          component: "k8s"
+
   # ── Redis Exporter — Redis server metrics ──────────────────
-  # Exposes: redis_memory_used_bytes, redis_connected_clients,
-  #   redis_commands_total, redis_keyspace_keys, redis_uptime_in_seconds
-  # Source: oliver006/redis_exporter
   - job_name: "redis"
     static_configs:
       - targets: ["redis-exporter:9121"]
@@ -71,9 +95,6 @@ scrape_configs:
           component: "redis"
 
   # ── MongoDB Exporter — MongoDB server metrics ──────────────
-  # Exposes: mongodb_ss_connections, mongodb_ss_opcounters_*,
-  #   mongodb_dbstats_dataSize, mongodb_dbstats_collections
-  # Source: percona/mongodb_exporter
   - job_name: "mongodb"
     static_configs:
       - targets: ["mongodb-exporter:9216"]
@@ -81,10 +102,11 @@ scrape_configs:
           service: "mongodb"
           component: "mongodb"
 
+  # ── MinIO — object storage metrics ─────────────────────────
   - job_name: "minio"
     metrics_path: /minio/v2/metrics/cluster
     static_configs:
       - targets: ["minio:9000"]
         labels:
           service: "minio"
-          component: "storage"        
+          component: "storage"

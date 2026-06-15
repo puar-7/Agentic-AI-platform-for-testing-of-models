@@ -1,0 +1,69 @@
+# =============================================================
+# 01-config.yaml  —  Shared non-secret configuration
+#
+# This ConfigMap is injected (envFrom) into backend, blackbox and
+# celery-worker. Every key mirrors the corresponding Docker Compose
+# environment variable. Connection strings deliberately use the
+# SAME logical hostnames as Compose (mongo, redis, kafka, minio) —
+# those names are resolved to the host node via `hostAliases` in
+# each Deployment, so no value here has to change between Compose
+# and k8s. Extra keys a given pod doesn't use are harmless.
+#
+# Two placeholders are filled in by the install step (see README):
+#   192.168.65.254   → the k3s node's IP (host that publishes Compose ports)
+#
+# SECRETS (SARVAM_API_KEY, HF token, MinIO keys, etc.) are NOT here.
+# Create them as a Secret named `agentic-secret` via:
+#   kubectl create secret generic agentic-secret \
+#     --from-env-file=.secret.env -n agentic
+# =============================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agentic-config
+  namespace: agentic
+data:
+  # ── LLM provider selection ────────────────────────────────
+  # Match your .env. If you use vLLM on the guide's GPU box, set
+  # LLM_PROVIDER=vllm and point VLLM_BASE_URL at http://<gpu-ip>:8100/v1
+  LLM_PROVIDER: "ollama"
+  OLLAMA_BASE_URL: "http://host.docker.internal:11434"
+  OLLAMA_MODEL: "llama3.2:3b"
+  SARVAM_MODEL: "sarvam-m"
+  VLLM_BASE_URL: "http://vllm:8000/v1"
+  VLLM_MODEL: "meta-llama/Meta-Llama-3-8B-Instruct"
+
+  # ── Datastores (logical names → node via hostAliases) ─────
+  MONGODB_URI: "mongodb://mongo:27017"
+  MONGODB_DB: "agentic_framework"
+  REDIS_URL: "redis://redis:6379/0"
+
+  # ── In-cluster service (REAL k8s DNS, NOT a hostAlias) ────
+  BLACK_BOX_MCP_URL: "http://blackbox:8001/mcp/sse"
+
+  # ── Object storage ────────────────────────────────────────
+  STORAGE_BACKEND: "minio"
+  MINIO_ENDPOINT: "minio:9000"
+  MINIO_SECURE: "false"
+
+  # ── Event streaming ───────────────────────────────────────
+  KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+  KAFKA_ENABLED: "true"
+
+  # ── Offline model caches (baked + hostPath-mounted) ───────
+  HF_HOME: "/app/.cache/huggingface"
+  SENTENCE_TRANSFORMERS_HOME: "/app/.cache/huggingface"
+  TRANSFORMERS_CACHE: "/app/.cache/huggingface"
+  TORCH_HOME: "/app/.cache/torch"
+
+  # ── Python runtime ────────────────────────────────────────
+  # /app  → import `backend.*`   |   black_box_core → blackbox internals
+  # (adapter.py also re-adds black_box_core to sys.path at runtime).
+  PYTHONUNBUFFERED: "1"
+  PYTHONPATH: "/app:/app/backend/black_box_core"
+
+  # ── CORS — browser origin of the React app (NodePort 30300) ─
+  # The React bundle calls the backend cross-origin, so the backend
+  # must allow this origin. localhost works when you browse from the
+  # k3s host; the node-IP entry covers access from another machine.
+  CORS_ORIGINS: "http://localhost:30300,http://192.168.65.254:30300"

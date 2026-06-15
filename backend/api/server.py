@@ -98,7 +98,7 @@ _cors_origins = (
         "http://localhost:8501",
     ]
 )
-
+Instrumentator().instrument(app).expose(app)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins,
@@ -110,7 +110,7 @@ app.add_middleware(
 # ------------------------------------------------------------------
 # Prometheus metrics — auto-instruments all endpoints
 # ------------------------------------------------------------------
-Instrumentator().instrument(app).expose(app)
+
 # ------------------------------------------------------------------
 # Static file mounts
 # ------------------------------------------------------------------

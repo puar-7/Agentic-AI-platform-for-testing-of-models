@@ -1,0 +1,105 @@
+# =============================================================
+# 10-backend.yaml  —  FastAPI main service (Chat + Workflow orchestration)
+#
+# Reaches:
+#   - blackbox   → in-cluster k8s Service `blackbox:8001` (MCP/SSE)
+#   - mongo/redis/kafka/minio/ollama → host node, via hostAliases below
+# Exposed:
+#   - NodePort 30800 → browser (React) + Prometheus scrape
+#
+# Placeholders filled by the install step:
+#   /run/desktop/mnt/host/c/Users/puar4/Downloads/Agentic AI  → absolute path of the repo on the host
+#   192.168.65.254    → k3s node IP (where Compose publishes its ports)
+# =============================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+  namespace: agentic
+  labels: { app: backend }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: backend }
+  template:
+    metadata:
+      labels: { app: backend }
+    spec:
+      # ── Resolve Compose service names to the host node ──────
+      # mongo/redis/kafka/minio run in Docker Compose and publish
+      # their ports on the host. Aliasing the names to the node IP
+      # lets us keep the Compose connection strings unchanged AND
+      # fixes Kafka's advertised listener (kafka:9092 → node IP).
+      # NOTE: `blackbox` is intentionally NOT aliased — it is a real
+      # in-cluster Service resolved by Kubernetes DNS.
+      hostAliases:
+        - ip: "192.168.65.254"
+          hostnames:
+            - mongo
+            - redis
+            - kafka
+            - minio
+            - host.docker.internal
+      containers:
+        - name: backend
+          image: agenticai-backend:latest
+          # Air-gapped: use the image already imported into containerd.
+          # NEVER switch to Always (there is no registry to pull from).
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+              name: http
+          envFrom:
+            - configMapRef: { name: agentic-config }
+            - secretRef:    { name: agentic-secret }
+          resources:
+            requests: { cpu: "250m", memory: "512Mi" }
+            limits:   { cpu: "2",    memory: "3Gi" }   # tune to host RAM
+          # Embedding model loads at startup → allow up to ~5 min before
+          # the pod is considered failed.
+          startupProbe:
+            httpGet: { path: /metrics, port: 8000 }
+            periodSeconds: 10
+            failureThreshold: 30
+          readinessProbe:
+            httpGet: { path: /metrics, port: 8000 }
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: { path: /metrics, port: 8000 }
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            - { name: hf-cache,         mountPath: /app/.cache/huggingface, readOnly: true }
+            - { name: uploads,          mountPath: /app/backend/storage/uploads }
+            - { name: index,            mountPath: /app/backend/storage/index }
+            - { name: shared-workspace, mountPath: /app/backend/storage/shared_workspace }
+            - { name: reports,          mountPath: /app/backend/storage/reports }
+      # ── hostPath volumes = the SAME dirs Docker Compose mounts ─
+      volumes:
+        - name: hf-cache
+          hostPath: { path: /run/desktop/mnt/host/c/Users/puar4/Downloads/Agentic AI/offline_models/huggingface, type: Directory }
+        - name: uploads
+          hostPath: { path: /run/desktop/mnt/host/c/Users/puar4/Downloads/Agentic AI/backend/storage/uploads, type: DirectoryOrCreate }
+        - name: index
+          hostPath: { path: /run/desktop/mnt/host/c/Users/puar4/Downloads/Agentic AI/backend/storage/index, type: DirectoryOrCreate }
+        - name: shared-workspace
+          hostPath: { path: /run/desktop/mnt/host/c/Users/puar4/Downloads/Agentic AI/backend/storage/shared_workspace, type: DirectoryOrCreate }
+        - name: reports
+          hostPath: { path: /run/desktop/mnt/host/c/Users/puar4/Downloads/Agentic AI/backend/storage/reports, type: DirectoryOrCreate }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend
+  namespace: agentic
+  labels: { app: backend }
+spec:
+  type: NodePort
+  selector: { app: backend }
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+      nodePort: 30800

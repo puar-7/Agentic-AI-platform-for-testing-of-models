@@ -1,0 +1,13 @@
+# =============================================================
+# 00-namespace.yaml
+# All Agentic-AI compute-plane objects live in the `agentic`
+# namespace so they are easy to list, monitor, and tear down
+# (kubectl delete namespace agentic) without touching anything
+# else on the cluster.
+# =============================================================
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agentic
+  labels:
+    app.kubernetes.io/part-of: agentic-ai

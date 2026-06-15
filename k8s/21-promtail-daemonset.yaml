@@ -1,0 +1,95 @@
+# =============================================================
+# 21-promtail-daemonset.yaml  —  k8s pod-log shipper (Docker Desktop)
+#
+# WHY THIS EXISTS (and replaces the promtail snippet from the Linux plan):
+# On Docker Desktop the Compose Promtail can't reliably bind-mount the
+# VM-internal /var/log/pods directory. So instead of teaching the Compose
+# Promtail about pod logs, we run a SECOND Promtail INSIDE the cluster as
+# a DaemonSet. It tails /var/log/pods on the node (the Docker Desktop VM)
+# and pushes to the SAME Compose Loki, so Grafana shows k8s pod logs next
+# to Compose container logs.
+#
+# It uses static file scraping (no Kubernetes API / no RBAC needed).
+#
+# Reuses the grafana/promtail:3.0.0 image you already have from Compose —
+# on Docker Desktop the Docker image store is shared with Kubernetes, so
+# no import step is required (imagePullPolicy: IfNotPresent uses it).
+#
+# Placeholder 192.168.65.254 = the host-gateway IP as seen from a pod
+# (the IP that host.docker.internal resolves to — see the runbook).
+# =============================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: promtail-k8s-config
+  namespace: agentic
+data:
+  promtail.yaml: |
+    server:
+      http_listen_port: 9080
+      grpc_listen_port: 0
+    positions:
+      filename: /run/promtail/positions.yaml
+    clients:
+      # Push to the Compose Loki (published on the host at :3100).
+      - url: http://192.168.65.254:3100/loki/api/v1/push
+    scrape_configs:
+      - job_name: k8s-pods
+        static_configs:
+          - targets: [localhost]
+            labels:
+              job: k8s
+              __path__: /var/log/pods/*/*/*.log
+        pipeline_stages:
+          # containerd writes CRI-format lines: <ts> stdout F <message>
+          - cri: {}
+          # Extract namespace / pod / container from the file path:
+          #   /var/log/pods/<ns>_<pod>_<uid>/<container>/<restart>.log
+          - regex:
+              source: filename
+              expression: '/var/log/pods/(?P<namespace>[^_]+)_(?P<pod>.+)_[^/]+/(?P<container>[^/]+)/[0-9]+\.log'
+          - labels:
+              namespace:
+              pod:
+              container:
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: promtail-k8s
+  namespace: agentic
+  labels: { app: promtail-k8s }
+spec:
+  selector:
+    matchLabels: { app: promtail-k8s }
+  template:
+    metadata:
+      labels: { app: promtail-k8s }
+    spec:
+      tolerations:
+        - operator: Exists
+      # Pod logs under /var/log/pods are root-owned → read as root.
+      securityContext:
+        runAsUser: 0
+      containers:
+        - name: promtail
+          image: grafana/promtail:3.0.0
+          imagePullPolicy: IfNotPresent
+          args: ["-config.file=/etc/promtail/promtail.yaml"]
+          ports:
+            - containerPort: 9080
+              name: http
+          resources:
+            requests: { cpu: "50m",  memory: "64Mi" }
+            limits:   { cpu: "200m", memory: "256Mi" }
+          volumeMounts:
+            - { name: config,    mountPath: /etc/promtail }
+            - { name: pods-logs, mountPath: /var/log/pods, readOnly: true }
+            - { name: positions, mountPath: /run/promtail }
+      volumes:
+        - name: config
+          configMap: { name: promtail-k8s-config }
+        - name: pods-logs
+          hostPath: { path: /var/log/pods }
+        - name: positions
+          emptyDir: {}

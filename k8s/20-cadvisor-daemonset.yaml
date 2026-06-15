@@ -1,0 +1,74 @@
+# =============================================================
+# 20-cadvisor-daemonset.yaml  —  Container metrics for k8s pods
+#
+# The Compose cAdvisor reads /var/lib/docker and therefore CANNOT
+# see k3s pods (they run under containerd). This DaemonSet runs a
+# second cAdvisor inside the cluster and exposes it on NodePort
+# 30808 so the EXTERNAL Compose Prometheus can scrape per-pod
+# CPU/memory/network for the k8s workloads.
+#
+# Uses the same gcr.io/cadvisor/cadvisor image you already pull in
+# Compose — import it into containerd too (see README).
+# =============================================================
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: cadvisor-k8s
+  namespace: agentic
+  labels: { app: cadvisor-k8s }
+spec:
+  selector:
+    matchLabels: { app: cadvisor-k8s }
+  template:
+    metadata:
+      labels: { app: cadvisor-k8s }
+    spec:
+      automountServiceAccountToken: false
+      tolerations:
+        - operator: Exists          # run on the single (control-plane) node
+      containers:
+        - name: cadvisor
+          image: gcr.io/cadvisor/cadvisor:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+              name: http
+          resources:
+            requests: { cpu: "100m", memory: "128Mi" }
+            limits:   { cpu: "500m", memory: "512Mi" }
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - { name: rootfs,  mountPath: /rootfs,        readOnly: true }
+            - { name: var-run, mountPath: /var/run,       readOnly: true }
+            - { name: sys,     mountPath: /sys,           readOnly: true }
+            - { name: docker,  mountPath: /var/lib/docker, readOnly: true }
+            - { name: disk,    mountPath: /dev/disk,      readOnly: true }
+      volumes:
+        - name: rootfs
+          hostPath: { path: / }
+        - name: var-run
+          hostPath: { path: /var/run }
+        - name: sys
+          hostPath: { path: /sys }
+        - name: docker
+          # k3s has no /var/lib/docker — DirectoryOrCreate avoids a
+          # mount failure; cAdvisor reads cgroups from /sys regardless.
+          hostPath: { path: /var/lib/docker, type: DirectoryOrCreate }
+        - name: disk
+          hostPath: { path: /dev/disk }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cadvisor-k8s
+  namespace: agentic
+  labels: { app: cadvisor-k8s }
+spec:
+  type: NodePort
+  selector: { app: cadvisor-k8s }
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      nodePort: 30808

@@ -1,0 +1,79 @@
+# =============================================================
+# 12-celery-worker.yaml  —  Heavy ML / XAI pipeline worker
+#
+# Same image as blackbox; only the entrypoint differs. Pulls jobs
+# from the Compose Redis (broker) and writes outputs to the shared
+# host dirs. NO Service — nothing connects TO the worker.
+#
+# WHY replicas=1 AND --concurrency=1:
+#   safe_workspace() in adapter.py uses os.chdir(), which is
+#   process-wide. One task per process is mandatory. Each job runs
+#   in an isolated jobs/{task_id}/ workspace, so the shared volume
+#   is safe. (You *could* later raise replicas — each pod is a
+#   separate process — without touching the os.chdir refactor, but
+#   keep it at 1 on a single node.)
+#
+# WHY NO liveness/readiness probe:
+#   A pipeline run can take 20+ minutes. An aggressive probe would
+#   risk killing the pod mid-job. The worker is a foreground process:
+#   if it crashes, the container exits and Kubernetes restarts it.
+#   That is the correct failure signal here.
+# =============================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: celery-worker
+  namespace: agentic
+  labels: { app: celery-worker }
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate          # never run two workers against the workspace at once
+  selector:
+    matchLabels: { app: celery-worker }
+  template:
+    metadata:
+      labels: { app: celery-worker }
+    spec:
+      hostAliases:
+        - ip: "192.168.65.254"
+          hostnames:
+            - redis
+            - minio
+            - host.docker.internal
+      containers:
+        - name: celery-worker
+          image: agenticai-blackbox:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - celery
+            - -A
+            - backend.celery_app:celery_app
+            - worker
+            - --loglevel=info
+            - --concurrency=1
+            - --max-tasks-per-child=1
+            - -Q
+            - celery
+          envFrom:
+            - configMapRef: { name: agentic-config }
+            - secretRef:    { name: agentic-secret }
+          resources:
+            requests: { cpu: "1",  memory: "1Gi" }
+            # High limit (or remove) so a heavy LIME/SHAP/RISE run is
+            # not OOM-killed. Tune to your host RAM.
+            limits:   { cpu: "6",  memory: "8Gi" }
+          volumeMounts:
+            - { name: torch-cache,      mountPath: /app/.cache/torch, readOnly: true }
+            - { name: shared-workspace, mountPath: /app/backend/storage/shared_workspace }
+            - { name: reports,          mountPath: /app/backend/storage/reports }
+            - { name: spurious,         mountPath: /app/spurious, readOnly: true }
+      volumes:
+        - name: torch-cache
+          hostPath: { path: /run/desktop/mnt/host/c/Users/puar4/Downloads/Agentic AI/offline_models/torch, type: Directory }
+        - name: shared-workspace
+          hostPath: { path: /run/desktop/mnt/host/c/Users/puar4/Downloads/Agentic AI/backend/storage/shared_workspace, type: DirectoryOrCreate }
+        - name: reports
+          hostPath: { path: /run/desktop/mnt/host/c/Users/puar4/Downloads/Agentic AI/backend/storage/reports, type: DirectoryOrCreate }
+        - name: spurious
+          hostPath: { path: /run/desktop/mnt/host/c/Users/puar4/Downloads/Agentic AI/spurious, type: Directory }
