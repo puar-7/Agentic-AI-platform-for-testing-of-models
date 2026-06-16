@@ -42,7 +42,7 @@ services:
     container_name: drdo-mongo
     restart: unless-stopped
     ports:
-      - "27017:27017"
+      - "27018:27017"
     volumes:
       - mongo_data:/data/db
 

@@ -34,7 +34,7 @@ data:
   VLLM_MODEL: "meta-llama/Meta-Llama-3-8B-Instruct"
 
   # ── Datastores (logical names → node via hostAliases) ─────
-  MONGODB_URI: "mongodb://mongo:27017"
+  MONGODB_URI: "mongodb://mongo:27018"
   MONGODB_DB: "agentic_framework"
   REDIS_URL: "redis://redis:6379/0"
 
